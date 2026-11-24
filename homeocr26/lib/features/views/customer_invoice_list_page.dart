@@ -30,6 +30,7 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
   late final CustomerInvoiceViewModel _viewModel;
   late final TextEditingController _searchController;
   String _searchQuery = '';
+  PaymentBookRowStyle? _styleFilter;
 
   @override
   void initState() {
@@ -162,16 +163,21 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
                       onClear: () => unawaited(model.clearListFilter(context)),
                     ),
                   ),
+                // Status chips replaced by tappable colour legend.
+                // Default selectedState ('all') is kept on the view-model.
+                // Padding(
+                //   padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                //   child: InvoiceStatusFilterChips(
+                //     selected: model.selectedState,
+                //     onSelected: model.setSelectedState,
+                //   ),
+                // ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: InvoiceStatusFilterChips(
-                    selected: model.selectedState,
-                    onSelected: model.setSelectedState,
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: PaymentBookColorLegend(
+                    selected: _styleFilter,
+                    onSelected: (style) => setState(() => _styleFilter = style),
                   ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: PaymentBookColorLegend(),
                 ),
                 Expanded(child: _buildBody(model, visible)),
                 _InvoiceListTotals(
@@ -314,6 +320,12 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
             listCustomerLabel: item.listCustomerLabel,
             displayNumber: item.displayNumber,
             invoiceNumber: item.invoiceNumber,
+          ),
+        )
+        .where(
+          (item) => PaymentBookColorLegend.matches(
+            item.paymentBookRowStyle,
+            _styleFilter,
           ),
         )
         .toList(growable: false);

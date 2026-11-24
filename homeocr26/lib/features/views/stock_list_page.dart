@@ -161,7 +161,7 @@ class _StockListPageState extends State<StockListPage> with LiveRefreshMixin {
                     child: Text(
                       model.statusText.isEmpty
                           ? (model.refiningOrder
-                              ? 'Sorting by stock id…'
+                              ? 'Sorting by stock number…'
                               : 'Loading…')
                           : model.statusText,
                       style: TextStyle(

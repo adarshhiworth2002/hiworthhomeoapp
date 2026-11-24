@@ -17,6 +17,11 @@ class CustomerPaymentListService {
   static DateTime? _cachedAt;
   static Future<List<CustomerPaymentRecord>>? _inFlight;
   static const _cacheTtl = Duration(seconds: 4);
+  /// Cancelled locally / on website — never resurrect via head merge.
+  static final Set<int> _removedIds = <int>{};
+  /// Exact ids from the last successful newest-page response (not re-sorted cache).
+  static Set<int> _lastHeadIds = <int>{};
+  static final List<void Function(int paymentId)> _removalListeners = [];
 
   static bool get hasFreshCache =>
       _cache != null &&
@@ -26,6 +31,15 @@ class CustomerPaymentListService {
   static List<CustomerPaymentRecord> get cached =>
       _cache ?? const <CustomerPaymentRecord>[];
 
+  /// Cash Book VMs listen so a cancel updates open screens without pull-refresh.
+  static void addRemovalListener(void Function(int paymentId) listener) {
+    _removalListeners.add(listener);
+  }
+
+  static void removeRemovalListener(void Function(int paymentId) listener) {
+    _removalListeners.remove(listener);
+  }
+
   static Future<List<CustomerPaymentRecord>> fetch({
     required String sessionId,
     String? webSessionId,
@@ -33,17 +47,25 @@ class CustomerPaymentListService {
     bool headOnly = false,
   }) async {
     if (!forceRefresh && !headOnly && hasFreshCache) {
-      return _cache!;
+      return _dropRemoved(_cache!);
     }
     if (!forceRefresh &&
         !headOnly &&
         _cache != null &&
         _cache!.isNotEmpty) {
-      return _cache!;
+      return _dropRemoved(_cache!);
     }
 
+    // Never share an in-flight full fetch with a head reconcile (or vice versa).
     final pending = _inFlight;
-    if (!forceRefresh && pending != null) return pending;
+    if (!forceRefresh && headOnly && pending != null) {
+      // Wait for current request, then run a fresh head so cancel is not missed.
+      try {
+        await pending;
+      } catch (_) {}
+    } else if (!forceRefresh && pending != null) {
+      return pending;
+    }
 
     final future = _fetchPreferred(
       flutterSessionId: sessionId,
@@ -70,55 +92,74 @@ class CustomerPaymentListService {
       final fromApi = headOnly
           ? await _refreshHead(flutterSessionId)
           : await _fetchAllFlutter(flutterSessionId);
-      if (fromApi.isNotEmpty) {
-        _cache = fromApi;
-        _cachedAt = DateTime.now();
-        return fromApi;
-      }
+      final cleaned = _dropRemoved(fromApi);
+      _cache = cleaned;
+      _cachedAt = DateTime.now();
+      return cleaned;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('CustomerPaymentListService flutter api: $e');
       }
     }
 
-    return _cache ?? const [];
+    return _dropRemoved(_cache ?? const []);
   }
 
-  static List<CustomerPaymentRecord> _mergeNewestFirst(
+  /// Newest API page is source of truth for that window.
+  /// Ids that were on the previous head page but missing now = cancelled.
+  static List<CustomerPaymentRecord> _reconcileWithHead(
     List<CustomerPaymentRecord> head,
     List<CustomerPaymentRecord>? previous,
   ) {
-    if (previous == null || previous.isEmpty) {
-      final copy = [...head]..sort(_compareNewestFirst);
-      return copy;
-    }
-    final byId = <int, CustomerPaymentRecord>{};
+    final headById = <int, CustomerPaymentRecord>{};
     final withoutId = <CustomerPaymentRecord>[];
     for (final payment in head) {
       final id = payment.id;
+      if (id != null && _removedIds.contains(id)) continue;
       if (id == null) {
         withoutId.add(payment);
       } else {
-        byId[id] = payment;
+        headById[id] = payment;
       }
     }
-    // Drop cancelled/missing ids that used to be in head.
-    final headIds = byId.keys.toSet();
+
+    final newHeadIds = headById.keys.toSet();
+    // First live poll after a cold/full cache: seed from previous newest page
+    // so cancels already gone from the API drop immediately (not only next poll).
+    if (_lastHeadIds.isEmpty && previous != null && previous.isNotEmpty) {
+      final sorted = [...previous]..sort(_compareNewestFirst);
+      final seedCount = head.length.clamp(1, InvoiceListPager.pageSize);
+      _lastHeadIds = {
+        for (final p in sorted.take(seedCount))
+          if (p.id != null) p.id!,
+      };
+    }
+    // Drop anything that was on the last real head page and is gone now.
+    for (final id in _lastHeadIds) {
+      if (!newHeadIds.contains(id)) {
+        _removedIds.add(id);
+      }
+    }
+    _lastHeadIds = Set<int>.from(newHeadIds);
+
+    if (previous == null || previous.isEmpty) {
+      final copy = [...headById.values, ...withoutId];
+      copy.sort(_compareNewestFirst);
+      return copy;
+    }
+
+    final byId = Map<int, CustomerPaymentRecord>.from(headById);
     for (final payment in previous) {
       final id = payment.id;
       if (id == null) {
         withoutId.add(payment);
         continue;
       }
-      if (headIds.isNotEmpty && !byId.containsKey(id)) {
-        // Keep older pages not in this head refresh.
-        byId.putIfAbsent(id, () => payment);
-      } else {
-        byId.putIfAbsent(id, () => payment);
-      }
+      if (_removedIds.contains(id)) continue;
+      if (byId.containsKey(id)) continue;
+      // Still keep older pages not covered by this head response.
+      byId[id] = payment;
     }
-    // If a previous id is absent from a full (non-head) fetch, it was cancelled.
-    // Head refresh already putIfAbsent above; full replace happens when previous=null.
 
     final merged = [...byId.values, ...withoutId];
     merged.sort(_compareNewestFirst);
@@ -131,6 +172,7 @@ class CustomerPaymentListService {
     final byId = <int, CustomerPaymentRecord>{};
     final withoutId = <CustomerPaymentRecord>[];
     var offset = 0;
+    Set<int>? firstPageIds;
 
     for (var page = 0; page < InvoiceListPager.maxPages; page++) {
       final batch = await _fetchPage(
@@ -140,9 +182,17 @@ class CustomerPaymentListService {
       );
       if (batch.isEmpty) break;
 
+      if (page == 0) {
+        firstPageIds = {
+          for (final p in batch)
+            if (p.id != null) p.id!,
+        };
+      }
+
       var added = 0;
       for (final payment in batch) {
         final id = payment.id;
+        if (id != null && _removedIds.contains(id)) continue;
         if (id == null) {
           withoutId.add(payment);
           added++;
@@ -163,6 +213,10 @@ class CustomerPaymentListService {
       offset += InvoiceListPager.pageSize;
     }
 
+    if (firstPageIds != null) {
+      _lastHeadIds = firstPageIds;
+    }
+
     final merged = [...byId.values, ...withoutId];
     merged.sort(_compareNewestFirst);
     return merged;
@@ -177,13 +231,29 @@ class CustomerPaymentListService {
         limit: InvoiceListPager.pageSize,
         offset: 0,
       );
-      if (page.isEmpty) return _cache ?? const [];
-      return _mergeNewestFirst(page, _cache);
+      if (page.isEmpty) {
+        if (kDebugMode) {
+          debugPrint(
+            'get_customer_payment_list head empty — keeping cache '
+            '(${_cache?.length ?? 0})',
+          );
+        }
+        return _dropRemoved(_cache ?? const []);
+      }
+      final before = _cache?.length ?? 0;
+      final merged = _reconcileWithHead(page, _cache);
+      if (kDebugMode && merged.length != before) {
+        debugPrint(
+          'get_customer_payment_list head reconcile: '
+          '$before → ${merged.length} (removed=${_removedIds.length})',
+        );
+      }
+      return merged;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('get_customer_payment_list head refresh: $e');
       }
-      return _cache ?? const [];
+      return _dropRemoved(_cache ?? const []);
     }
   }
 
@@ -258,5 +328,43 @@ class CustomerPaymentListService {
   static void clearCache() {
     _cache = null;
     _cachedAt = null;
+    // Keep _removedIds + _lastHeadIds so live sync cannot resurrect cancels.
+  }
+
+  /// Instantly drop a cancelled payment so live sync cannot bring it back.
+  static void removeFromCache(int paymentId) {
+    if (paymentId <= 0) return;
+    _removedIds.add(paymentId);
+    _lastHeadIds.remove(paymentId);
+    final current = _cache;
+    if (current != null && current.isNotEmpty) {
+      final next =
+          current.where((p) => p.id != paymentId).toList(growable: false);
+      if (next.length != current.length) {
+        _cache = next;
+        _cachedAt = DateTime.now();
+      }
+    }
+    for (final listener in List<void Function(int)>.from(_removalListeners)) {
+      try {
+        listener(paymentId);
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('CustomerPaymentListService removal listener: $e');
+        }
+      }
+    }
+  }
+
+  static List<CustomerPaymentRecord> _dropRemoved(
+    List<CustomerPaymentRecord> rows,
+  ) {
+    if (_removedIds.isEmpty || rows.isEmpty) return rows;
+    return rows
+        .where((p) {
+          final id = p.id;
+          return id == null || !_removedIds.contains(id);
+        })
+        .toList(growable: false);
   }
 }

@@ -297,10 +297,14 @@ class EmployeePerformanceRow {
       fullBillingMonth:
           EmployeePerformanceSummary._int(json['full_billing_month']) ?? 0,
       avgWorkMinutesToday:
-          _double(json['avg_work_minutes_today']) ?? 0,
+          _double(json['avg_work_minutes_today']) ??
+              _double(json['work_minutes']) ??
+              0,
       avgWorkTimeToday:
           EmployeePerformanceSummary._string(json['avg_work_time_today']),
-      workMinutesTotal: _double(json['work_minutes_total']) ?? 0,
+      workMinutesTotal: _double(json['work_minutes_total']) ??
+          _double(json['work_minutes']) ??
+          0,
     );
   }
 

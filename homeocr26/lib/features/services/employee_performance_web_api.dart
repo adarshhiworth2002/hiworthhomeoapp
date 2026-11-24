@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
@@ -10,8 +12,9 @@ import 'session_helper.dart';
 
 /// Website fallback when `/api/flutter/get_employee_performance*` is empty.
 ///
-/// Mirrors `/employee-performance` (worker list) and
-/// `/employee-performance/{id}/bills` (per-worker invoices).
+/// Mirrors `/employee-performance` (worker list),
+/// `/employee-performance/{id}/bills` (per-worker invoices), and
+/// `/employee-performance/kpi` chart JSON (`work_minutes`).
 class EmployeePerformanceWebApi {
   const EmployeePerformanceWebApi._();
 
@@ -51,6 +54,19 @@ class EmployeePerformanceWebApi {
           '[${rows.map((e) => e.displayName).join(", ")}]',
         );
       }
+
+      // Website graph source of truth for work minutes.
+      final kpiHtml = await session.getHtml('/employee-performance/kpi');
+      final kpiById = <int, EmployeeKpiChartRow>{};
+      final kpiByName = <String, EmployeeKpiChartRow>{};
+      if (kpiHtml != null && kpiHtml.isNotEmpty) {
+        for (final chart in parseKpiChartHtml(kpiHtml)) {
+          if (chart.id > 0) kpiById[chart.id] = chart;
+          final key = chart.label.trim().toLowerCase();
+          if (key.isNotEmpty) kpiByName[key] = chart;
+        }
+      }
+
       final now = DateTime.now();
       final today = DateTime(now.year, now.month, now.day);
       final monthStart = DateTime(now.year, now.month, 1);
@@ -58,8 +74,10 @@ class EmployeePerformanceWebApi {
       final enriched = <EmployeePerformanceRow>[];
       for (final row in rows) {
         final wid = row.workerId ?? row.id;
+        final chart = kpiById[wid] ??
+            kpiByName[row.displayName.trim().toLowerCase()];
         if (wid <= 0) {
-          enriched.add(row);
+          enriched.add(_withKpiMinutes(row, chart));
           continue;
         }
         final bills = await session.getWorkerBills(
@@ -80,23 +98,176 @@ class EmployeePerformanceWebApi {
           }
         }
         enriched.add(
-          row.copyWith(
-            billsToday: todayCount,
-            billsMonth: bills.length,
-            totalBills: bills.length,
+          _withKpiMinutes(
+            row.copyWith(
+              billsToday: todayCount,
+              billsMonth: bills.length,
+              totalBills: bills.length,
+            ),
+            chart,
           ),
         );
       }
+
+      // Include KPI-only workers missing from the list page.
+      for (final chart in [...kpiById.values]) {
+        final key = chart.label.trim().toLowerCase();
+        final already = enriched.any(
+          (e) =>
+              (e.workerId ?? e.id) == chart.id ||
+              e.displayName.trim().toLowerCase() == key,
+        );
+        if (already) continue;
+        enriched.add(
+          EmployeePerformanceRow(
+            id: chart.id,
+            displayName: chart.label,
+            workerId: chart.id > 0 ? chart.id : null,
+            billsToday: chart.invoiceCount,
+            billsMonth: chart.invoiceCount,
+            totalBills: chart.invoiceCount,
+            workMinutesTotal: chart.workMinutes,
+            avgWorkMinutesToday: chart.workMinutes,
+            avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
+          ),
+        );
+      }
+
       if (kDebugMode) {
         debugPrint(
           'EmployeePerformanceWebApi: stats '
-          '${enriched.map((e) => '${e.displayName}:t${e.billsToday}/m${e.billsMonth}').join(", ")}',
+          '${enriched.map((e) => '${e.displayName}:t${e.billsToday}/m${e.billsMonth}/wm${e.workMinutesTotal}').join(", ")}',
         );
       }
       return (workers: enriched, billsByWorker: billsByWorker);
     } finally {
       session.close();
     }
+  }
+
+  /// Work minutes only — used when Flutter API already returned employee rows.
+  static Future<List<EmployeeKpiChartRow>> fetchKpiChartRows({
+    required String email,
+    required String password,
+    String? apiToken,
+  }) async {
+    final session = await _WebSession.open(
+      email: email,
+      password: password,
+      apiToken: apiToken,
+    );
+    if (session == null) return const [];
+    try {
+      final html = await session.getHtml('/employee-performance/kpi');
+      if (html == null || html.isEmpty) return const [];
+      return parseKpiChartHtml(html);
+    } finally {
+      session.close();
+    }
+  }
+
+  static EmployeePerformanceRow _withKpiMinutes(
+    EmployeePerformanceRow row,
+    EmployeeKpiChartRow? chart,
+  ) {
+    if (chart == null) return row;
+    return row.copyWith(
+      workMinutesTotal: chart.workMinutes,
+      avgWorkMinutesToday: chart.workMinutes,
+      avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
+    );
+  }
+
+  static String _formatMinutesAsHhMm(double minutes) {
+    if (minutes <= 0) return '00:00';
+    final total = minutes.round();
+    final h = total ~/ 60;
+    final m = total % 60;
+    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+  }
+
+  /// Parses `#employee-performance-chart-data` JSON from the KPI page.
+  static List<EmployeeKpiChartRow> parseKpiChartHtml(String html) {
+    final payloads = <String>[];
+
+    final byId = RegExp(
+      r'''id=["']employee-performance-chart-data["'][^>]*>([\s\S]*?)</(?:script|div|pre|code|textarea)>''',
+      caseSensitive: false,
+    );
+    for (final m in byId.allMatches(html)) {
+      final raw = m.group(1)?.trim();
+      if (raw != null && raw.isNotEmpty) payloads.add(raw);
+    }
+
+    if (payloads.isEmpty) {
+      final jsonBlob = RegExp(
+        r'\{\s*"rows"\s*:\s*\[[\s\S]*?"work_minutes"\s*:[\s\S]*?\}',
+        caseSensitive: false,
+      );
+      for (final m in jsonBlob.allMatches(html)) {
+        payloads.add(m.group(0)!);
+      }
+    }
+
+    for (final raw in payloads) {
+      final decoded = _tryDecodeMap(raw);
+      if (decoded == null) continue;
+      final rowsRaw = decoded['rows'];
+      if (rowsRaw is! List) continue;
+      final out = <EmployeeKpiChartRow>[];
+      for (final item in rowsRaw) {
+        if (item is! Map) continue;
+        final map = Map<String, dynamic>.from(item);
+        final id = _asInt(map['id']) ?? 0;
+        final label = (map['label'] ?? map['name'] ?? '').toString().trim();
+        if (label.isEmpty) continue;
+        out.add(
+          EmployeeKpiChartRow(
+            id: id,
+            label: label,
+            workMinutes: _asDouble(map['work_minutes']) ?? 0,
+            totalAmount: _asDouble(map['total_amount']) ?? 0,
+            invoiceCount: _asInt(map['invoice_count']) ?? 0,
+          ),
+        );
+      }
+      if (out.isNotEmpty) {
+        if (kDebugMode) {
+          debugPrint(
+            'EmployeePerformanceWebApi: kpi chart '
+            '${out.map((e) => '${e.label}:${e.workMinutes}').join(", ")}',
+          );
+        }
+        return out;
+      }
+    }
+    return const [];
+  }
+
+  static Map<String, dynamic>? _tryDecodeMap(String raw) {
+    var text = raw.trim();
+    if (text.startsWith('<!--')) {
+      text = text.replaceFirst(RegExp(r'^<!--'), '').replaceFirst(RegExp(r'-->$'), '').trim();
+    }
+    if (!text.startsWith('{')) return null;
+    try {
+      final decoded = json.decode(text);
+      if (decoded is Map<String, dynamic>) return decoded;
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    } catch (_) {}
+    return null;
+  }
+
+  static int? _asInt(dynamic v) {
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse(v?.toString() ?? '');
+  }
+
+  static double? _asDouble(dynamic v) {
+    if (v is double) return v;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v?.toString() ?? '');
   }
 
   static Future<List<EmployeePerformanceRow>> fetchWorkers({
@@ -246,6 +417,7 @@ class EmployeePerformanceWebApi {
       }
 
       final state = (status ?? '').toLowerCase();
+      final minutesFromHours = _hhMmToMinutesString(workHours);
       out.add(
         InvoiceSummaryModel(
           id: id,
@@ -261,11 +433,23 @@ class EmployeePerformanceWebApi {
           paymentState: state.contains('paid') ? 'paid' : null,
           isPaid: state.contains('paid'),
           workHours: workHours,
+          workMinutes: minutesFromHours,
           billedBy: (billedBy ?? '').trim().isEmpty ? null : billedBy!.trim(),
         ),
       );
     }
     return out;
+  }
+
+  static String? _hhMmToMinutesString(String? hhmm) {
+    if (hhmm == null || hhmm.isEmpty) return null;
+    final m = RegExp(r'^(\d{1,2}):(\d{2})(?::(\d{2}))?$').firstMatch(hhmm.trim());
+    if (m == null) return null;
+    final h = int.tryParse(m.group(1)!) ?? 0;
+    final min = int.tryParse(m.group(2)!) ?? 0;
+    final sec = int.tryParse(m.group(3) ?? '') ?? 0;
+    final total = h * 60 + min + (sec / 60.0);
+    return total.toStringAsFixed(2);
   }
 
   static String _ymd(DateTime d) =>
@@ -700,4 +884,21 @@ class _WebSession {
     }
     return false;
   }
+}
+
+/// One worker bar from `/employee-performance/kpi` chart JSON.
+class EmployeeKpiChartRow {
+  const EmployeeKpiChartRow({
+    required this.id,
+    required this.label,
+    this.workMinutes = 0,
+    this.totalAmount = 0,
+    this.invoiceCount = 0,
+  });
+
+  final int id;
+  final String label;
+  final double workMinutes;
+  final double totalAmount;
+  final int invoiceCount;
 }

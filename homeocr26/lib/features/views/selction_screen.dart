@@ -36,6 +36,8 @@ class SelectionScreen extends StatefulWidget {
 class _SelectionScreenState extends State<SelectionScreen> {
   late final NetAmountViewModel _netAmountViewModel;
   late final PaymentBookViewModel _paymentBookViewModel;
+  Timer? _chequePollTimer;
+  bool _chequePollBusy = false;
 
   static const Color _primaryBlue = Color(0xFF00BCF8);
   static const Color _accentGreen = Color(0xFF40B448);
@@ -54,7 +56,14 @@ class _SelectionScreenState extends State<SelectionScreen> {
     _paymentBookViewModel = PaymentBookViewModel();
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(_notifyChequeClearance());
+      // Immediate cheque pull + notification, then poll every few seconds so
+      // new deposits alert while the user stays on home (independent of
+      // the heavier warmAll / payment-book live sync).
+      unawaited(_pollChequeClearance());
+      _chequePollTimer?.cancel();
+      _chequePollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        unawaited(_pollChequeClearance());
+      });
 
       unawaited(
             () async {
@@ -85,33 +94,25 @@ class _SelectionScreenState extends State<SelectionScreen> {
   // CHEQUE NOTIFICATION
   // ==========================================================
 
-  Future<void> _notifyChequeClearance() async {
-    if (!mounted) return;
+  Future<void> _pollChequeClearance() async {
+    if (!mounted || _chequePollBusy) return;
+    _chequePollBusy = true;
+    try {
+      final items = await ChequeClearanceViewModel.prefetch(
+        context,
+        forceRefresh: true,
+      );
+      if (!mounted || items.isEmpty) return;
 
-    var count =
-        ChequeClearanceService.cachedItems?.length ?? 0;
-
-    if (count <= 0) {
-      final items =
-      await ChequeClearanceViewModel.prefetch(context);
-
-      count = items.length;
+      await ChequeNotificationService.notifyIfNeeded(
+        context: context,
+        count: items.length,
+        chequeIds: ChequeClearanceService.fingerprintIds(items),
+        onOpen: _openChequeClearance,
+      );
+    } finally {
+      _chequePollBusy = false;
     }
-
-    if (!mounted || count <= 0) return;
-
-    await ChequeNotificationService.notifyIfNeeded(
-      context: context,
-      count: count,
-      onOpen: () {
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) =>
-            const ChequeClearancePage(),
-          ),
-        );
-      },
-    );
   }
 
   // ==========================================================
@@ -135,6 +136,7 @@ class _SelectionScreenState extends State<SelectionScreen> {
 
     // Soft warm other sections; always force payment book so it tracks the
     // website within a few seconds (cache TTL is short).
+    // Cheque clearance has its own 3s poll + notification path.
     await HomePrefetchService.warmAll(
       context,
       netAmountViewModel: _netAmountViewModel,
@@ -157,6 +159,8 @@ class _SelectionScreenState extends State<SelectionScreen> {
 
   @override
   void dispose() {
+    _chequePollTimer?.cancel();
+    _chequePollTimer = null;
     LiveDataSync.stop();
 
     _netAmountViewModel.dispose();

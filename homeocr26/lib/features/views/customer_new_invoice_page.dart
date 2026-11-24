@@ -35,6 +35,7 @@ import '../widgets/app_responsive.dart';
 import '../widgets/system_safe.dart';
 import '../../models/qr_model.dart';
 import 'add_to_customer.dart';
+import 'live_refresh_mixin.dart';
 import '../theme.dart';
 
 class _NamedOption {
@@ -189,6 +190,11 @@ class _BillLine {
   int? stockDisplayId;
   /// Odoo `entry.stock` row id for precise restock.
   int? entryStockId;
+  /// Frozen stock identity last written to the server. Field edits may change
+  /// [addQrData]/[entryStockId]; Save restocks this identity then re-adds.
+  String? committedQrData;
+  String? committedQrDataAlt;
+  int? committedEntryStockId;
   /// Odoo `account.move` id from add_to_invoice (draft name is often `/`).
   int? serverInvoiceId;
   /// Odoo `account.move.line` id when editing an existing bill line.
@@ -287,6 +293,46 @@ class _BillLine {
     warehouseStockBase = null;
     revision++;
   }
+
+  /// Clear stock-derived fields filled only after BATCH is chosen.
+  void clearStockDerivedFields() {
+    manuf = null;
+    expiry = null;
+    group = null;
+    mrp = '';
+    tax = '';
+    hsn = '';
+    rack = '';
+    unitTp = '';
+    unitP = '';
+    availableStock = null;
+    warehouseStockBase = null;
+    stockDisplayId = null;
+    entryStockId = null;
+    addQrData = null;
+    addQrDataAlt = null;
+  }
+
+  /// After Potency changes: user must re-pick Company → Pack → BATCH.
+  void clearAfterPotencyChange() {
+    company = null;
+    pack = null;
+    batch = null;
+    clearStockDerivedFields();
+  }
+
+  /// After Company changes: user must re-pick Pack → BATCH.
+  void clearAfterCompanyChange() {
+    pack = null;
+    batch = null;
+    clearStockDerivedFields();
+  }
+
+  /// After Pack changes: user must re-pick BATCH.
+  void clearAfterPackChange() {
+    batch = null;
+    clearStockDerivedFields();
+  }
 }
 
 class _LineTemplate {
@@ -382,7 +428,8 @@ class CustomerNewInvoicePage extends StatefulWidget {
   State<CustomerNewInvoicePage> createState() => _CustomerNewInvoicePageState();
 }
 
-class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
+class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
+    with LiveRefreshMixin {
   final _addressCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
   // skipTraversal: dropdowns must not land focus here when they close.
@@ -440,6 +487,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
   int? _serverInvoiceId;
   /// Server-committed lines removed locally; zeroed on Save (not on Discard).
   final List<_BillLine> _deferredServerRemovals = [];
+  /// entry_stock_id values that must be qty=0 on the next header PUT
+  /// (fully removed; no sibling UI line still using that stock row).
+  final Set<int> _forceZeroEntryStockIds = {};
   InvoiceCalcResult _totals = InvoiceCalcResult.zero;
   /// Which invoice line shows the full edit form; others use draft-style summary.
   int? _editingLineIndex;
@@ -453,6 +503,11 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
   double? _customerOldBalance;
   /// Soft banner when outstanding + bill total exceeds credit limit (API).
   String? _creditLimitWarningBanner;
+  /// True while outstanding + this bill exceeds the customer's credit limit.
+  bool _creditLimitExceeded = false;
+  /// Customer key (`id|name`) for which [_loadCustomerBalances] last finished.
+  /// Save reuses that snapshot instead of re-scraping masters every time.
+  String? _balancesLoadedKey;
 
   List<_NamedOption> _customers = [];
   List<_NamedOption> _doctors = [];
@@ -479,6 +534,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
   final Set<String> _hsnKeys = {};
   final Set<String> _rackKeys = {};
   final List<_LineTemplate> _templates = [];
+
+  /// Dedupes repeated get_stock_list calls while picking Add-a-line fields.
+  final Map<String, List<StockItemModel>> _stockSearchCache = {};
+  final Map<String, Future<List<StockItemModel>>> _stockSearchInFlight = {};
 
   static const _paymentModes = ['Cash', 'Credit', 'UPI', 'Card', 'Cheque'];
   static const _gstTypes = ['GST MINUS', 'GST PLUS', 'IGST', 'No GST'];
@@ -538,6 +597,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     _seedFromExistingInvoices();
     _discountRateCtrl.addListener(_recalculate);
     _expenseCtrl.addListener(_recalculate);
+    // Pause global list polling while editing so Save/line sync is not
+    // starved by payment-book / cheque / invoice-list refreshes every 3s.
+    LiveDataSync.pause();
+    // Credit balances rarely change mid-edit — keep this light.
+    startLiveRefresh(
+      _liveRefreshCustomerInvoice,
+      interval: const Duration(seconds: 45),
+    );
     // Background only — UI is already visible.
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // New bill must not inherit a discarded move id from a prior scan.
@@ -554,9 +621,22 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       _loadResponsiblePeople();
       _loadMasterDropdowns();
       _loadDiscountCategories();
-      _loadStockSuggestionPools();
+      // New bill: seed dropdown pools from stock. Edit: seed already has lines
+      // — skip the heavy get_stock_list(300) so open stays fast.
+      if (widget.editInvoice == null) {
+        unawaited(_loadStockSuggestionPools());
+      }
       _loadNextInvoiceNumber();
-      _refreshEditHeaderFromServer();
+      // Edit path: merge server line ids first, then hydrate Available Stock
+      // per batch (stock_in_hand is often a product total — ignore it).
+      if (widget.editInvoice != null) {
+        unawaited(() async {
+          await _refreshEditHeaderFromServer();
+          if (!mounted) return;
+          await _hydrateEditLinesStock();
+        }());
+        unawaited(_prefetchEditFormForSave());
+      }
       _recalculate();
     });
   }
@@ -573,30 +653,6 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       if (!mounted) return;
       var responsible = (loaded.responsiblePerson ?? '').trim();
       int? responsibleId;
-      // Laravel get_customer_invoice often omits responsible — scrape edit form.
-      if (responsible.isEmpty && !AppConfig.odooRpcEnabled) {
-        final login = context.read<LoginViewmodel>();
-        var email = (login.loginEmail ?? '').trim();
-        var pass = login.loginPassword ?? '';
-        if (email.isEmpty || pass.isEmpty) {
-          final saved = await AuthSessionStore.load();
-          email = (saved?.email ?? '').trim();
-          pass = saved?.password ?? '';
-        }
-        final invId = seed.id ?? _serverInvoiceId;
-        if (email.isNotEmpty && pass.isNotEmpty && invId != null) {
-          final web = await FlutterCustomerInvoiceWebApi.fetchSelectedResponsible(
-            invoiceId: invId,
-            email: email,
-            password: pass,
-            apiToken: AuthSessionStore.currentApiToken,
-          );
-          if (web != null && web.name.trim().isNotEmpty) {
-            responsible = web.name.trim();
-            responsibleId = web.id;
-          }
-        }
-      }
       if (!mounted) return;
       setState(() {
         if (responsible.isNotEmpty) {
@@ -622,9 +678,117 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         if (doctor.isNotEmpty) _doctor = _NamedOption(name: doctor);
         final verified = (loaded.verifiedBy ?? '').trim();
         if (verified.isNotEmpty) _verifiedByCtrl.text = verified;
+        // Merge stock ids / Available Stock from detail when seed lacked them.
+        _mergeEditLineStockFromServer(loaded.lines);
       });
+      // Website scrape is slow — only when API omitted responsible and UI
+      // still blank. Runs after stock merge so Available Stock is not blocked.
+      if (responsible.isEmpty &&
+          (_responsible?.name ?? '').trim().isEmpty &&
+          !AppConfig.odooRpcEnabled) {
+        unawaited(_scrapeResponsibleForEdit(seed));
+      }
     } catch (e) {
       if (kDebugMode) debugPrint('refresh edit header: $e');
+    }
+  }
+
+  Future<void> _scrapeResponsibleForEdit(InvoiceSummaryModel seed) async {
+    try {
+      if (!mounted) return;
+      final login = context.read<LoginViewmodel>();
+      var email = (login.loginEmail ?? '').trim();
+      var pass = login.loginPassword ?? '';
+      if (email.isEmpty || pass.isEmpty) {
+        final saved = await AuthSessionStore.load();
+        email = (saved?.email ?? '').trim();
+        pass = saved?.password ?? '';
+      }
+      final invId = seed.id ?? _serverInvoiceId;
+      if (email.isEmpty || pass.isEmpty || invId == null) return;
+      final web = await FlutterCustomerInvoiceWebApi.fetchSelectedResponsible(
+        invoiceId: invId,
+        email: email,
+        password: pass,
+        apiToken: AuthSessionStore.currentApiToken,
+      );
+      if (!mounted || web == null || web.name.trim().isEmpty) return;
+      if ((_responsible?.name ?? '').trim().isNotEmpty) return;
+      final name = web.name.trim();
+      setState(() {
+        _responsible = _NamedOption(name: name, id: web.id);
+        final lower = name.toLowerCase();
+        if (!_responsiblePeople.any((r) => r.name.toLowerCase() == lower)) {
+          _responsiblePeople = [..._responsiblePeople, _responsible!]
+            ..sort(
+              (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+            );
+        }
+      });
+    } catch (e) {
+      if (kDebugMode) debugPrint('scrape responsible: $e');
+    }
+  }
+
+  /// Apply entry_stock_id + stock_in_hand from a fresh get_customer_invoice
+  /// onto existing UI lines (matched by odoo line id / product).
+  /// Each UI line is claimed at most once so duplicate DIACARD rows keep
+  /// distinct server line ids instead of all inheriting the first match.
+  void _mergeEditLineStockFromServer(List<InvoiceLineModel> serverLines) {
+    if (serverLines.isEmpty || _lines.isEmpty) return;
+    final claimed = <_BillLine>{};
+    for (final l in serverLines) {
+      final lid = l.id;
+      _BillLine? target;
+      if (lid != null && lid > 0) {
+        for (final line in _lines) {
+          if (claimed.contains(line)) continue;
+          if (line.odooLineId == lid) {
+            target = line;
+            break;
+          }
+        }
+      }
+      target ??= () {
+        final name = (l.productName ?? '').trim().toLowerCase();
+        if (name.isEmpty) return null;
+        final batch = (l.batch ?? '').trim().toLowerCase();
+        _BillLine? byName;
+        for (final line in _lines) {
+          if (claimed.contains(line)) continue;
+          if ((line.product ?? '').trim().toLowerCase() != name) continue;
+          final lineBatch = (line.batch ?? '').trim().toLowerCase();
+          if (batch.isNotEmpty && lineBatch.isNotEmpty && batch != lineBatch) {
+            continue;
+          }
+          // Prefer an unclaimed line that does not yet have this server id.
+          byName = line;
+          break;
+        }
+        return byName;
+      }();
+      if (target == null) continue;
+      claimed.add(target);
+      if (lid != null && lid > 0) {
+        target.odooLineId = lid;
+      }
+      if (l.stockEntryId != null && l.stockEntryId! > 0) {
+        target.entryStockId = l.stockEntryId;
+        if (target.serverCommitted) {
+          target.committedEntryStockId = l.stockEntryId;
+        }
+      }
+      // Server line_uid is source of truth on edit refresh (never keep a
+      // fuzzy-rematched sibling QR that would break qty Save).
+      final uid = (l.lineUid ?? l.productBarcode ?? '').trim();
+      if (uid.isNotEmpty) {
+        target.addQrData = uid;
+        if (target.serverCommitted) {
+          target.committedQrData = uid;
+        }
+      }
+      // Available Stock comes from get_stock_list per entry/batch — not
+      // invoice stock_in_hand (often a product-wide total).
     }
   }
 
@@ -717,6 +881,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       final line = _BillLine();
       line.odooLineId = l.id;
       line.applyFromStock(_LineTemplate.fromInvoiceLine(l));
+      // Keep stock identity so Available Stock / Save overlays work on edit.
+      if (l.stockEntryId != null && l.stockEntryId! > 0) {
+        line.entryStockId = l.stockEntryId;
+      }
       // Preserve QR uid so qty reduce can rebuild via add_to_invoice.
       final uid = (l.lineUid ?? l.productBarcode ?? '').trim();
       if (uid.isNotEmpty) {
@@ -731,7 +899,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         line.serverCommittedQty = qty;
         line.addedThisSession = false;
         line.serverInvoiceId = inv.id;
+        _markLineStockCommitted(line);
       }
+      // Do not seed Available Stock from invoice stock_in_hand — API often
+      // returns a product-wide total. _hydrateEditLinesStock fills per batch.
       if (l.discount != null || l.dis2Percent != null) {
         final d = (l.discount != null && l.discount! > 0)
             ? l.discount!
@@ -758,8 +929,157 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     }
   }
 
+  /// After opening an existing bill: refresh Available Stock from the selected
+  /// batch / entry_stock_id stock row (invoice `stock_in_hand` can be a
+  /// product-wide total — always prefer get_stock_list per entry).
+  Future<void> _hydrateEditLinesStock() async {
+    if (widget.editInvoice == null || _lines.isEmpty) return;
+    final needsLookup = <_BillLine>[];
+    for (final line in _lines) {
+      if (!line.fromStock) continue;
+      // Available Stock only once BATCH (or entry) is known.
+      final hasBatch = (line.batch ?? '').trim().isNotEmpty;
+      final hasEntry =
+          (line.entryStockId ?? line.committedEntryStockId) != null &&
+              (line.entryStockId ?? line.committedEntryStockId)! > 0;
+      if (!hasBatch && !hasEntry) continue;
+      needsLookup.add(line);
+    }
+    if (needsLookup.isEmpty) return;
+    final products = <String>{};
+    for (final line in needsLookup) {
+      final p = (line.product ?? '').trim();
+      if (p.isNotEmpty) products.add(p);
+    }
+    await Future.wait([
+      for (final p in products) _enrichOptionsForProduct(p),
+    ]);
+    if (!mounted) return;
+    for (final line in needsLookup) {
+      if (!mounted) return;
+      await _refreshAvailableStockForLine(line);
+      // Product search can miss the billed entry — retry with batch query and
+      // merge into the product cache so entry/batch match works.
+      if ((line.availableStock ?? '').trim().isEmpty &&
+          (line.batch ?? '').trim().isNotEmpty) {
+        final product = (line.product ?? '').trim();
+        final batch = (line.batch ?? '').trim();
+        final extra = await _fetchStockSearch(
+          product.isNotEmpty ? '$product $batch' : batch,
+        );
+        if (!mounted) return;
+        if (product.isNotEmpty && extra.isNotEmpty) {
+          final key = product.toLowerCase();
+          final prior = _stockSearchCache[key] ?? const <StockItemModel>[];
+          final seen = <int>{
+            for (final s in prior)
+              if (s.entryStockId != null) s.entryStockId!,
+          };
+          final merged = [...prior];
+          for (final s in extra) {
+            final id = s.entryStockId;
+            if (id != null && id > 0 && !seen.add(id)) continue;
+            merged.add(s);
+          }
+          _stockSearchCache[key] = merged;
+        }
+        await _refreshAvailableStockForLine(line);
+      }
+      // Last resort: get_stock by entry_stock_id for this batch's qty.
+      if ((line.availableStock ?? '').trim().isEmpty) {
+        final entryId = line.entryStockId ?? line.committedEntryStockId;
+        if (entryId != null && entryId > 0) {
+          await _hydrateAvailableFromStockDetail(line, entryId);
+        }
+      }
+    }
+  }
+
+  /// Fill Available Stock from get_stock for a known entry_stock_id.
+  Future<void> _hydrateAvailableFromStockDetail(
+    _BillLine line,
+    int entryId,
+  ) async {
+    final login = context.read<LoginViewmodel>();
+    final sessionId = login.sessionId ?? '';
+    if (sessionId.isEmpty) return;
+    try {
+      final response = await WebApiImpl().fetchInvoiceList(
+        endpointPath: EndPoint.stockDetail.path,
+        userDetails: ApiRequestHelper.jsonRpcCall({
+          'id': entryId,
+          'stock_id': entryId,
+          'entry_stock_id': entryId,
+          'limit': 1,
+          'get_all': false,
+        }),
+        sessionId: sessionId,
+        timeout: const Duration(seconds: 20),
+        logResponseBody: false,
+      );
+      if (!mounted || response.statusCode != 200) return;
+      final body = jsonDecode(response.body);
+      if (body is! Map<String, dynamic>) return;
+      final items = StockItemModel.parseList(body);
+      StockItemModel? matched;
+      for (final s in items) {
+        if (s.entryStockId == entryId ||
+            s.stockDisplayId == entryId ||
+            s.stockId == entryId) {
+          matched = s;
+          break;
+        }
+      }
+      matched ??= items.isNotEmpty ? items.first : null;
+      final remaining = matched?.entrySellableQty;
+      if (remaining == null || remaining < 0) return;
+      setState(() {
+        final reserved = _reservedQtyForStockIdentity(line);
+        line.warehouseStockBase = remaining + reserved;
+        line.availableStock = remaining == remaining.roundToDouble()
+            ? remaining.toInt().toString()
+            : remaining.toStringAsFixed(2);
+        if (matched!.entryStockId != null) {
+          line.entryStockId = matched.entryStockId;
+        }
+        final token = (matched.qrToken ?? '').trim();
+        if (_isUsableQrToken(token)) line.addQrData = token;
+      });
+    } catch (e) {
+      if (kDebugMode) debugPrint('hydrate stock detail: $e');
+    }
+  }
+
+  /// Prefetch website edit HTML + cookies so Save does not wait on login.
+  Future<void> _prefetchEditFormForSave() async {
+    final moveId = _serverInvoiceId ?? widget.editInvoice?.id;
+    if (moveId == null || moveId <= 0 || AppConfig.odooRpcEnabled) return;
+    try {
+      if (!mounted) return;
+      final login = context.read<LoginViewmodel>();
+      var email = (login.loginEmail ?? '').trim();
+      var pass = login.loginPassword ?? '';
+      if (email.isEmpty || pass.isEmpty) {
+        final saved = await AuthSessionStore.load();
+        email = (saved?.email ?? '').trim();
+        pass = saved?.password ?? '';
+      }
+      if (email.isEmpty || pass.isEmpty) return;
+      await FlutterCustomerInvoiceWebApi.prefetchInvoiceEditForm(
+        invoiceId: moveId,
+        email: email,
+        password: pass,
+        apiToken: AuthSessionStore.currentApiToken,
+      );
+    } catch (e) {
+      if (kDebugMode) debugPrint('prefetch edit form: $e');
+    }
+  }
+
   @override
   void dispose() {
+    stopLiveRefresh();
+    LiveDataSync.resume();
     _discountRateCtrl.removeListener(_recalculate);
     _expenseCtrl.removeListener(_recalculate);
     _addressCtrl.dispose();
@@ -772,6 +1092,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     _remarksCtrl.dispose();
     _verifiedByCtrl.dispose();
     super.dispose();
+  }
+
+  /// Live-sync credit limit while this bill is open (no full customer scrape).
+  Future<void> _liveRefreshCustomerInvoice() async {
+    if (!mounted || _saving) return;
+    final customer = _customer;
+    if (customer == null || customer.name.trim().isEmpty) return;
+    await _loadCustomerBalances(customer);
   }
 
   void _recalculate() {
@@ -806,24 +1134,118 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
   String? _buildCreditLimitBanner(InvoiceCalcResult totals) {
     final limit = _customer?.creditLimitAmount ?? 0;
-    if (limit <= 0) return null;
+    if (limit <= 0) {
+      _creditLimitExceeded = false;
+      return null;
+    }
     final bill = totals.total > 0 ? totals.total : totals.balance;
-    if (bill <= 0) return null;
+    final used = _customerOldBalance ?? 0;
     final info = CustomerCreditLimitInfo(
       creditLimit: limit,
-      outstanding: _customerOldBalance ?? 0,
-      availableCredit: limit - (_customerOldBalance ?? 0),
+      outstanding: used,
+      availableCredit: limit - used,
       customerId: _customer?.id,
       customerName: _customer?.name,
     );
-    if (!info.wouldExceed(bill)) return null;
-    final remaining = limit - (_customerOldBalance ?? 0);
-    String money(double v) =>
-        v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
-    return 'Credit limit warning: limit Rs ${money(limit)}, '
-        'outstanding Rs ${money(_customerOldBalance ?? 0)}, '
-        'available Rs ${money(remaining < 0 ? 0 : remaining)}, '
-        'this bill Rs ${money(bill)}.';
+    final exceeds = bill > 0 && info.wouldExceed(bill);
+    _creditLimitExceeded = exceeds;
+    if (!exceeds) return null;
+    return 'Credit limit is exceeded. Increase the limit on the website or '
+        'reduce this bill to save.';
+  }
+
+  String _moneyLabel(double v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+
+  Widget _buildCreditLimitCard() {
+    final limit = _customer?.creditLimitAmount;
+    if (_customer == null || limit == null || limit <= 0) {
+      return const SizedBox.shrink();
+    }
+    final used = _customerOldBalance ?? 0;
+    final remaining = limit - used;
+    final bill = _totals.total > 0 ? _totals.total : _totals.balance;
+    final exceeds = bill > 0 && (used + bill) > limit + 0.009;
+    final accent = exceeds ? const Color(0xFFE53935) : const Color(0xFF00BCF8);
+    final bg = exceeds ? const Color(0xFFFFEBEE) : const Color(0xFFE3F7FE);
+
+    Widget cell(String label, double value, {bool emphasize = false}) {
+      return Expanded(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              style: TextStyle(
+                color: sectionTextMuted,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              'Rs ${_moneyLabel(value)}',
+              style: TextStyle(
+                color: emphasize ? accent : sectionText,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: accent.withValues(alpha: 0.45)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Credit Limit',
+              style: TextStyle(
+                color: accent,
+                fontWeight: FontWeight.w800,
+                fontSize: 14,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                cell('Limit', limit),
+                cell('Used', used),
+                cell(
+                  'Remaining',
+                  remaining < 0 ? 0 : remaining,
+                  emphasize: exceeds,
+                ),
+              ],
+            ),
+            if (exceeds) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Credit limit is exceeded. Saving this bill is blocked until '
+                'the limit is increased on the website or the bill amount is reduced.',
+                style: TextStyle(
+                  color: accent,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   static String _formatLineNum(double v) =>
@@ -1032,39 +1454,140 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     return sid;
   }
 
-  Future<void> _loadPharmacyCustomers() async {
+  Future<void> _loadPharmacyCustomers({bool silent = false}) async {
     try {
-      final sid = await _odooSessionId();
-      if (sid.isEmpty) return;
-      final rows = await OdooRpcHelper.searchPharmacyCustomers(sid);
-      if (!mounted || rows.isEmpty) return;
-      setState(() {
-        final map = <String, _NamedOption>{
-          for (final c in _customers)
-            '${c.id ?? ''}|${c.name.toLowerCase()}': c,
-        };
-        for (final row in rows) {
-          final opt = _customerFromRow(row);
-          if (opt == null) continue;
-          final key = '${opt.id ?? ''}|${opt.name.toLowerCase()}';
-          final existing = map[key];
-          map[key] = existing == null
-              ? opt
-              : existing.copyWith(
-            id: opt.id ?? existing.id,
-            address: opt.address ?? existing.address,
-            phone: opt.phone ?? existing.phone,
-            defaultPaymentMode:
-            opt.defaultPaymentMode ?? existing.defaultPaymentMode,
-          );
-          // Also key by name-only for matches without id.
-          map['|${opt.name.toLowerCase()}'] = map[key]!;
+      final map = <String, _NamedOption>{
+        for (final c in _customers)
+          '${c.id ?? ''}|${c.name.toLowerCase()}': c,
+      };
+
+      void put(_NamedOption opt) {
+        final key = '${opt.id ?? ''}|${opt.name.toLowerCase()}';
+        final existing = map[key];
+        map[key] = existing == null
+            ? opt
+            : existing.copyWith(
+                id: opt.id ?? existing.id,
+                address: opt.address ?? existing.address,
+                phone: opt.phone ?? existing.phone,
+                defaultPaymentMode:
+                    opt.defaultPaymentMode ?? existing.defaultPaymentMode,
+                creditLimitAmount:
+                    opt.creditLimitAmount ?? existing.creditLimitAmount,
+              );
+        map['|${opt.name.toLowerCase()}'] = map[key]!;
+      }
+
+      if (AppConfig.odooRpcEnabled) {
+        final sid = await _odooSessionId();
+        if (sid.isNotEmpty) {
+          final rows = await OdooRpcHelper.searchPharmacyCustomers(sid);
+          for (final row in rows) {
+            final opt = _customerFromRow(row);
+            if (opt != null) put(opt);
+          }
         }
+      }
+
+      // Laravel / website Masters → Customers (full list — never filter by
+      // the currently selected name or newly added masters stay invisible).
+      try {
+        final login = context.read<LoginViewmodel>();
+        var email = (login.loginEmail ?? '').trim();
+        var pass = login.loginPassword ?? '';
+        if (email.isEmpty || pass.isEmpty) {
+          final saved = await AuthSessionStore.load();
+          email = (saved?.email ?? '').trim();
+          pass = saved?.password ?? '';
+        }
+        if (email.isNotEmpty && pass.isNotEmpty) {
+          final webRows =
+              await FlutterCustomerInvoiceWebApi.fetchCustomerMasterDirectory(
+            email: email,
+            password: pass,
+            apiToken: AuthSessionStore.currentApiToken,
+            // Browse cache only — full ~87 pages is too slow; type-to-search
+            // pulls the rest via ?q=.
+            maxPages: 2,
+          );
+          for (final row in webRows) {
+            final name = row.name.trim();
+            if (name.isEmpty) continue;
+            put(
+              _NamedOption(
+                name: name,
+                id: row.customerId,
+                creditLimitAmount:
+                    (row.creditLimit != null && row.creditLimit! > 0)
+                        ? row.creditLimit
+                        : null,
+              ),
+            );
+          }
+          if (kDebugMode) {
+            final names = webRows
+                .map((e) => e.name.trim())
+                .where((n) => n.isNotEmpty)
+                .take(8)
+                .join(', ');
+            debugPrint(
+              'pharmacy customers website=${webRows.length} '
+              'merged=${map.length}'
+              '${names.isEmpty ? '' : ' sample=[$names]'}',
+            );
+          }
+        }
+      } catch (e) {
+        if (kDebugMode) debugPrint('website pharmacy customers: $e');
+      }
+
+      if (!mounted) return;
+
+      // Never drop the currently selected / just-created customer from the list
+      // while the website/Odoo masters catch up.
+      final selected = _customer;
+      if (selected != null && selected.name.trim().isNotEmpty) {
+        put(selected);
+      }
+      if (map.isEmpty) return;
+
+      _NamedOption? refreshedSelected;
+      if (selected != null && selected.name.trim().isNotEmpty) {
+        refreshedSelected = selected;
+        for (final c in map.values) {
+          final sameId = selected.id != null &&
+              c.id != null &&
+              selected.id == c.id;
+          final sameName =
+              c.name.toLowerCase() == selected.name.toLowerCase();
+          if (sameId || sameName) {
+            refreshedSelected = selected.copyWith(
+              id: c.id ?? selected.id,
+              name: c.name.isNotEmpty ? c.name : selected.name,
+              creditLimitAmount:
+                  c.creditLimitAmount ?? selected.creditLimitAmount,
+              address: c.address ?? selected.address,
+              phone: c.phone ?? selected.phone,
+              defaultPaymentMode:
+                  c.defaultPaymentMode ?? selected.defaultPaymentMode,
+            );
+            break;
+          }
+        }
+      }
+
+      setState(() {
         _customers = map.values.toSet().toList()
           ..sort(
-                (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
           );
+        if (refreshedSelected != null) {
+          _customer = refreshedSelected;
+        }
       });
+      if (!silent) {
+        // no-op — kept for call-site clarity
+      }
     } catch (e) {
       if (kDebugMode) debugPrint('pharmacy customers load: $e');
     }
@@ -1442,34 +1965,26 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
   Future<void> _applyCustomerSelection(_NamedOption picked) async {
     var selected = picked;
-    // Refresh details from Odoo when we have an id.
-    if (picked.id != null) {
-      try {
-        final sid = await _odooSessionId();
-        if (sid.isNotEmpty) {
-          final row =
-          await OdooRpcHelper.readPharmacyCustomer(sid, picked.id!);
-          if (row != null) {
-            selected = _customerFromRow(row) ?? picked;
-          }
-        }
-      } catch (e) {
-        if (kDebugMode) debugPrint('apply customer details: $e');
-      }
-    }
-
     final payment = selected.defaultPaymentMode ??
         _paymentModeFromInvoices(selected);
 
+    // Paint the name immediately — never wait on network first.
     if (!mounted) return;
     setState(() {
       _customer = selected.name.isEmpty ? null : selected;
-      _addressCtrl.text = selected.address ?? '';
-      _phoneCtrl.text = selected.phone ?? '';
+      // Existing pick: apply known details. New create: leave typed fields.
+      if (picked.id != null || (selected.address ?? '').trim().isNotEmpty) {
+        _addressCtrl.text = selected.address ?? '';
+      }
+      if (picked.id != null || (selected.phone ?? '').trim().isNotEmpty) {
+        _phoneCtrl.text = selected.phone ?? '';
+      }
       _paymentMode = payment;
       _customerAdvance = null;
       _customerOldBalance = null;
+      _balancesLoadedKey = null;
       _creditLimitWarningBanner = null;
+      _creditLimitExceeded = false;
       if (selected.name.isNotEmpty &&
           !_customers.any(
                 (c) => c.name.toLowerCase() == selected.name.toLowerCase(),
@@ -1478,19 +1993,56 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           ..sort(
                 (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
           );
-      } else {
-        // Upgrade cached option with details.
+      } else if (selected.name.isNotEmpty) {
         _customers = _customers
             .map(
               (c) => c.name.toLowerCase() == selected.name.toLowerCase()
-              ? selected
-              : c,
-        )
+                  ? selected.copyWith(
+                      id: selected.id ?? c.id,
+                      address: selected.address ?? c.address,
+                      phone: selected.phone ?? c.phone,
+                      creditLimitAmount:
+                          selected.creditLimitAmount ?? c.creditLimitAmount,
+                      defaultPaymentMode: selected.defaultPaymentMode ??
+                          c.defaultPaymentMode,
+                    )
+                  : c,
+            )
             .toList();
       }
     });
     // Filling address must not steal the caret onto that field.
     _dismissKeyboardAfterFrame();
+
+    // Enrich from Odoo after the name is visible.
+    if (picked.id != null) {
+      try {
+        final sid = await _odooSessionId();
+        if (sid.isNotEmpty) {
+          final row =
+              await OdooRpcHelper.readPharmacyCustomer(sid, picked.id!);
+          final enriched = row == null ? null : _customerFromRow(row);
+          if (enriched != null && mounted) {
+            selected = enriched;
+            setState(() {
+              if (_customer != null &&
+                  (_customer!.id == picked.id ||
+                      _customer!.name.toLowerCase() ==
+                          picked.name.toLowerCase())) {
+                _customer = enriched;
+                _addressCtrl.text = enriched.address ?? _addressCtrl.text;
+                _phoneCtrl.text = enriched.phone ?? _phoneCtrl.text;
+                _paymentMode = enriched.defaultPaymentMode ??
+                    _paymentModeFromInvoices(enriched);
+              }
+            });
+          }
+        }
+      } catch (e) {
+        if (kDebugMode) debugPrint('apply customer details: $e');
+      }
+    }
+
     unawaited(_loadCustomerBalances(selected));
     if (selected.name.isNotEmpty) {
       unawaited(_applyCustomerPriceCategory(selected));
@@ -1499,7 +2051,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
   Future<void> _loadCustomerBalances(_NamedOption customer) async {
     final name = customer.name.trim();
-    if (name.isEmpty) return;
+    if (name.isEmpty || !mounted) return;
     try {
       final login = context.read<LoginViewmodel>();
       final flutterSid = (login.sessionId ?? '').trim();
@@ -1548,6 +2100,17 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           );
           if (master != null) {
             hit = (advance: master.advance, oldBalance: master.oldBalance);
+            if (master.creditLimit != null &&
+                master.creditLimit! > 0 &&
+                mounted &&
+                _customer != null &&
+                _customer!.name.toLowerCase() == name.toLowerCase()) {
+              setState(() {
+                _customer = _customer!.copyWith(
+                  creditLimitAmount: master.creditLimit,
+                );
+              });
+            }
           }
         }
         if (!useful(hit) &&
@@ -1571,7 +2134,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
             password: pass,
             apiToken: AuthSessionStore.currentApiToken,
           );
-          if (web != null) hit = web;
+          if (web != null) {
+            hit = (advance: web.advance, oldBalance: web.oldBalance);
+            if (web.creditLimit != null &&
+                web.creditLimit! > 0 &&
+                mounted &&
+                _customer != null &&
+                _customer!.name.toLowerCase() == name.toLowerCase()) {
+              setState(() {
+                _customer = _customer!.copyWith(
+                  creditLimitAmount: web.creditLimit,
+                );
+              });
+            }
+          }
         }
       } else {
         final sid = await _odooSessionId();
@@ -1587,7 +2163,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       }
       if (!mounted) return;
 
-      // Refresh credit limit from pharmacy.customer (API) when Odoo is on.
+      // Refresh credit limit (Odoo RPC and/or website masters).
       CustomerCreditLimitInfo? credit;
       if (AppConfig.odooRpcEnabled) {
         final sid = await _odooSessionId();
@@ -1623,37 +2199,49 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           oldBalance: hit.oldBalance,
         );
       }
+      _balancesLoadedKey =
+          '${customer.id ?? ''}|${name.toLowerCase()}';
       _recalculate();
     } catch (e) {
       if (kDebugMode) debugPrint('load customer balances: $e');
     }
   }
 
-  /// Non-blocking credit-limit warning (same rule as website / API fields).
-  /// Returns true to continue; never blocks save.
+  /// Blocks save when credit limit is exceeded. Returns false to abort save.
   Future<bool> _warnIfCreditLimitExceeded() async {
     final customer = _customer;
     if (customer == null) return true;
+
+    // Fast Save: reuse balances already loaded when this customer was picked.
+    // Avoid a second masters scrape on every Save tap.
+    final key = '${customer.id ?? ''}|${customer.name.trim().toLowerCase()}';
+    if (_balancesLoadedKey != key) {
+      await _loadCustomerBalances(customer);
+      if (!mounted) return false;
+    }
 
     final billAmount = _totals.total > 0 ? _totals.total : _totals.balance;
     if (billAmount <= 0) return true;
 
     CustomerCreditLimitInfo? info;
     try {
-      final sid = await _odooSessionId();
-      if (sid.isNotEmpty) {
-        info = await OdooRpcHelper.readCustomerCreditLimitInfo(
-          sid,
-          customerId: customer.id,
-          customerName: customer.name,
-          oldBalance: _customerOldBalance,
-        );
+      if (AppConfig.odooRpcEnabled) {
+        final sid = await _odooSessionId();
+        if (sid.isNotEmpty) {
+          info = await OdooRpcHelper.readCustomerCreditLimitInfo(
+            sid,
+            customerId: customer.id,
+            customerName: customer.name,
+            oldBalance: _customerOldBalance,
+          );
+        }
       }
     } catch (e) {
       if (kDebugMode) debugPrint('credit limit check: $e');
     }
 
-    final limit = info?.creditLimit ?? customer.creditLimitAmount ?? 0;
+    final limit =
+        info?.creditLimit ?? _customer?.creditLimitAmount ?? customer.creditLimitAmount ?? 0;
     if (limit <= 0) return true;
 
     info ??= CustomerCreditLimitInfo(
@@ -1664,16 +2252,22 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       customerName: customer.name,
     );
 
-    if (!info.wouldExceed(billAmount)) return true;
-    if (!mounted) return true;
+    if (!info.wouldExceed(billAmount)) {
+      if (_creditLimitExceeded) {
+        setState(() => _creditLimitExceeded = false);
+      }
+      return true;
+    }
+    if (!mounted) return false;
 
+    setState(() => _creditLimitExceeded = true);
     final message = info.warningMessage(billAmount);
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: sectionBg,
         title: const Text(
-          'Credit Limit Warning',
+          'Credit Limit Exceeded',
           style: TextStyle(color: sectionText, fontWeight: FontWeight.w700),
         ),
         content: Text(
@@ -1694,7 +2288,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         ],
       ),
     );
-    return true;
+    return false;
   }
 
   void _mergeTemplateIntoPools(_LineTemplate t) {
@@ -1709,9 +2303,88 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
   }
 
   String? _formatAvailableStock(StockItemModel stock) {
-    final v = stock.availableStock ?? stock.stock ?? stock.itemQty;
+    final v = stock.entrySellableQty;
     if (v == null) return null;
     return v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2);
+  }
+
+  /// Warehouse qty for the selected batch / entry only (not whole medicine).
+  double? _warehouseQtyForLine(
+    _BillLine line,
+    List<StockItemModel> rows,
+  ) {
+    if (rows.isEmpty) return null;
+    final lineBatch = (line.batch ?? '').trim();
+    final entryId = line.entryStockId ?? line.committedEntryStockId;
+    if (entryId != null && entryId > 0) {
+      for (final s in rows) {
+        if (s.entryStockId != entryId &&
+            s.stockId != entryId &&
+            s.stockDisplayId != entryId) {
+          continue;
+        }
+        // If UI batch was changed, ignore a stale entry that still points at
+        // the previous batch — fall through to batch match below.
+        if (lineBatch.isNotEmpty &&
+            (s.batch ?? '').trim().isNotEmpty &&
+            !_fieldEquals(s.batch, line.batch)) {
+          break;
+        }
+        return s.entrySellableQty;
+      }
+    }
+    if (lineBatch.isEmpty) return null;
+    // Same batch may span multiple entry rows — sum only that batch.
+    var sum = 0.0;
+    var any = false;
+    for (final s in rows) {
+      if (!_fieldEquals(s.batch, line.batch)) continue;
+      if ((line.potency ?? '').trim().isNotEmpty &&
+          !_potencyEquals(s.potency, line.potency)) {
+        continue;
+      }
+      if ((line.company ?? '').trim().isNotEmpty &&
+          !_fieldEquals(s.company, line.company)) {
+        continue;
+      }
+      if ((line.pack ?? '').trim().isNotEmpty &&
+          !_fieldEquals(s.packing, line.pack)) {
+        continue;
+      }
+      final q = s.entrySellableQty;
+      if (q == null) continue;
+      sum += q;
+      any = true;
+    }
+    // Company/pack filters can miss the row after a batch-only change.
+    if (!any) {
+      for (final s in rows) {
+        if (!_fieldEquals(s.batch, line.batch)) continue;
+        if ((line.potency ?? '').trim().isNotEmpty &&
+            !_potencyEquals(s.potency, line.potency)) {
+          continue;
+        }
+        final q = s.entrySellableQty;
+        if (q == null) continue;
+        sum += q;
+        any = true;
+      }
+    }
+    return any ? sum : null;
+  }
+
+  StockItemModel? _stockRowForEntry(
+    List<StockItemModel> rows,
+    int entryId,
+  ) {
+    for (final s in rows) {
+      if (s.entryStockId == entryId ||
+          s.stockId == entryId ||
+          s.stockDisplayId == entryId) {
+        return s;
+      }
+    }
+    return null;
   }
 
   /// Warehouse qty minus this bill's reserved qty (and other matching lines).
@@ -1740,7 +2413,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
   }
 
   /// Sum qty of bill lines that share the same stock identity as [line].
+  /// Prefers [entryStockId] so sibling batches of the same medicine do not
+  /// share one Available Stock pool.
   double _reservedQtyForStockIdentity(_BillLine line) {
+    final entry = line.entryStockId ?? line.committedEntryStockId;
+    if (entry != null && entry > 0) {
+      var total = 0.0;
+      for (final other in _lines) {
+        final e = other.entryStockId ?? other.committedEntryStockId;
+        if (e == entry) {
+          total += InvoiceCalcHelper.parseNum(other.qty);
+        }
+      }
+      return total;
+    }
     return _reservedQtyForIdentity(
       product: line.product,
       potency: line.potency,
@@ -1761,6 +2447,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     final batchKey = _normField(batch);
     final packKey = _normField(pack);
     if (productKey.isEmpty) return 0;
+    // Without batch, do not treat every potency row as one pool — that shows
+    // "whole product" stock instead of the selected batch.
+    if (batchKey.isEmpty) return 0;
     var total = 0.0;
     for (final other in _lines) {
       if (_normField(other.product) != productKey) continue;
@@ -1769,8 +2458,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           !_potencyEquals(other.potency, potency)) {
         continue;
       }
-      if (batchKey.isNotEmpty &&
-          _normField(other.batch).isNotEmpty &&
+      if (_normField(other.batch).isEmpty ||
           !_fieldEquals(other.batch, batch)) {
         continue;
       }
@@ -1797,7 +2485,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       preservePotency: preservePotency,
       preserveProduct: preserveProduct,
     );
-    final warehouse = stock.availableStock ?? stock.stock ?? stock.itemQty;
+    final warehouse = stock.entrySellableQty;
     if (warehouse != null && warehouse >= 0) {
       line.warehouseStockBase = warehouse;
     }
@@ -1809,6 +2497,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       }
       if (stock.entryStockId != null) {
         line.entryStockId = stock.entryStockId;
+      }
+      final token = (stock.qrToken ?? '').trim();
+      if (_isUsableQrToken(token)) {
+        line.addQrData = token;
       }
     }
     _mergeTemplateIntoPools(t);
@@ -1929,8 +2621,11 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     return _pickBestStockRow(matches);
   }
 
-  /// Refresh Available Stock from the row that matches product / potency /
-  /// company / batch / pack (From stock lines only).
+  /// Refresh Available Stock for the selected batch / entry_stock_id only.
+  /// Never uses a product-wide total across sibling batches.
+  ///
+  /// Never overwrite a locked invoice `entry_stock_id` / `line_uid` — fuzzy
+  /// stock rematch can pick a sibling DIACARD row and break Save qty writes.
   Future<void> _refreshAvailableStockForLine(_BillLine line) async {
     if (!line.fromStock) {
       if (line.availableStock != null) {
@@ -1939,27 +2634,106 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       return;
     }
     final product = (line.product ?? '').trim();
-    if (product.isEmpty) {
+    final entryId = line.entryStockId ?? line.committedEntryStockId;
+    if (product.isEmpty && (entryId == null || entryId <= 0)) {
       setState(() => line.availableStock = null);
       return;
     }
-    final rows = await _stockRowsForProduct(product);
-    if (!mounted) return;
-    final match = _matchStockForAvailable(line, rows);
-    setState(() {
-      if (match == null) {
+    // Without a batch or entry, do not show another batch's / product total.
+    if ((line.batch ?? '').trim().isEmpty &&
+        (entryId == null || entryId <= 0)) {
+      setState(() {
+        line.warehouseStockBase = null;
         line.availableStock = null;
-        return;
+      });
+      return;
+    }
+    final lockedEntry = entryId != null && entryId > 0;
+    final lockedQr = _isUsableQrToken(line.addQrData);
+    final rows = product.isNotEmpty
+        ? await _stockRowsForProduct(product)
+        : await _fetchStockSearch('');
+    if (!mounted) return;
+
+    final lineBatch = (line.batch ?? '').trim();
+    StockItemModel? match;
+    if (entryId != null && entryId > 0) {
+      match = _stockRowForEntry(rows, entryId);
+      // Stale entry after BATCH change — do not keep old batch qty.
+      if (match != null &&
+          lineBatch.isNotEmpty &&
+          (match.batch ?? '').trim().isNotEmpty &&
+          !_fieldEquals(match.batch, line.batch)) {
+        match = null;
       }
-      final warehouse = match.availableStock ?? match.stock ?? match.itemQty;
-      if (warehouse != null && warehouse >= 0) {
-        line.warehouseStockBase = warehouse;
+    }
+    // Prefer the selected batch over a sibling product row when entry missed.
+    if (match == null && lineBatch.isNotEmpty) {
+      match = _matchStockForAvailable(line, rows);
+      if (match == null) {
+        // Batch-only fallback (company/pack may differ across entries).
+        final loose = <StockItemModel>[];
+        for (final s in rows) {
+          if (!_fieldEquals(s.batch, line.batch)) continue;
+          if ((line.potency ?? '').trim().isNotEmpty &&
+              !_potencyEquals(s.potency, line.potency)) {
+            continue;
+          }
+          loose.add(s);
+        }
+        match = _pickBestStockRow(loose);
       }
-      // Keep column in sync with Qty: warehouse minus reserved on this bill.
-      line.availableStock = _formatAvailableAfterReserve(line, warehouse) ??
-          _formatAvailableStock(match);
-      if (match.stockId != null) line.stockDisplayId = match.stockId;
-      if (match.entryStockId != null) line.entryStockId = match.entryStockId;
+    }
+    final remaining = _warehouseQtyForLine(line, rows) ??
+        match?.entrySellableQty;
+    // Keep previously hydrated value only when stock search cannot rematch.
+    if (remaining == null && match == null) {
+      if ((line.availableStock ?? '').trim().isEmpty) {
+        setState(() => line.availableStock = null);
+      }
+      return;
+    }
+    // Rebind when unlocked, or when the locked entry is a different batch than
+    // the UI (BATCH pick) so Save can restock old + deduct new.
+    final matchEntry = match?.entryStockId;
+    final allowRebindEntry = !lockedEntry ||
+        (matchEntry != null &&
+            matchEntry > 0 &&
+            entryId != null &&
+            matchEntry != entryId);
+    setState(() {
+      if (remaining != null && remaining >= 0) {
+        // Remaining is batch/entry scoped. Baseline includes this bill's qty so
+        // recompute / local Qty edits stay correct (same as stock_in_hand seed).
+        final reserved = _reservedQtyForStockIdentity(line);
+        line.warehouseStockBase = remaining + reserved;
+        line.availableStock = remaining == remaining.roundToDouble()
+            ? remaining.toInt().toString()
+            : remaining.toStringAsFixed(2);
+      } else if (match != null) {
+        line.availableStock = _formatAvailableStock(match);
+      }
+      if (match != null) {
+        if (match.stockId != null) line.stockDisplayId = match.stockId;
+        if (allowRebindEntry && match.entryStockId != null) {
+          line.entryStockId = match.entryStockId;
+        }
+        if (!lockedQr || allowRebindEntry) {
+          final token = (match.qrToken ?? '').trim();
+          if (_isUsableQrToken(token)) {
+            line.addQrData = token;
+          }
+        }
+        // Prefer real stock batch when invoice line carried HSN-as-batch.
+        final stockBatch = (match.batch ?? '').trim();
+        final lineHsn = line.hsn.trim();
+        if (stockBatch.isNotEmpty &&
+            (lineBatch.isEmpty ||
+                (lineHsn.isNotEmpty &&
+                    lineBatch.toLowerCase() == lineHsn.toLowerCase()))) {
+          line.batch = stockBatch;
+        }
+      }
     });
   }
 
@@ -1973,7 +2747,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
     // Product + potency → exact medicine row (not when potency-only pick).
     // Prefer company / pack / batch when already chosen so Available Stock
-    // reflects the matching stock entry.
+    // reflects the matching stock entry — never a sibling batch total.
     if (!potencyOnly && product.isNotEmpty && potency.isNotEmpty) {
       final rows = await _stockRowsForProduct(product);
       if (!mounted) return;
@@ -1992,6 +2766,58 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         }
         return;
       }
+      final batchKnown = (line.batch ?? '').trim().isNotEmpty;
+      final entryKnown =
+          line.entryStockId != null && line.entryStockId! > 0;
+      final samePotency = rows
+          .where((r) => _potencyEquals(r.potency, line.potency))
+          .toList(growable: false);
+      // Bind warehouse / entry only when this batch is chosen (or unique).
+      final bindBatchStock =
+          entryKnown || batchKnown || samePotency.length == 1;
+      if (!bindBatchStock) {
+        if (kDebugMode) {
+          debugPrint(
+            'Stock defaults deferred for "$product" / "$potency" — '
+            'pick a batch to show Available Stock '
+            '(${samePotency.length} stock rows)',
+          );
+        }
+        setState(() {
+          // Meta only — do not show another batch's qty as Available Stock.
+          final t = _LineTemplate.fromStock(match);
+          if ((line.company ?? '').trim().isEmpty &&
+              (t.company ?? '').trim().isNotEmpty) {
+            line.company = t.company;
+          }
+          if ((line.pack ?? '').trim().isEmpty &&
+              (t.pack ?? '').trim().isNotEmpty) {
+            line.pack = t.pack;
+          }
+          if ((line.group ?? '').trim().isEmpty &&
+              (t.group ?? '').trim().isNotEmpty) {
+            line.group = t.group;
+          }
+          if (line.hsn.trim().isEmpty && (t.hsn ?? '').trim().isNotEmpty) {
+            line.hsn = t.hsn!.trim();
+          }
+          if (line.rack.trim().isEmpty && (t.rack ?? '').trim().isNotEmpty) {
+            line.rack = t.rack!.trim();
+          }
+          if (line.tax.trim().isEmpty && (t.tax ?? '').trim().isNotEmpty) {
+            line.tax = t.tax!.trim();
+          }
+          line.warehouseStockBase = null;
+          line.availableStock = null;
+          if (!entryKnown) {
+            line.entryStockId = null;
+            line.stockDisplayId = null;
+          }
+        });
+        await _maybeApplyLineDiscount(line);
+        _recalculate();
+        return;
+      }
       setState(
             () => _applyStockToLine(
           line,
@@ -2003,6 +2829,16 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       );
       if (line.fromStock) {
         await _applyWebsiteStockId(line);
+        // List rows sometimes omit line_uid — fetch it so Save can add_to_invoice.
+        if (!_isUsableQrToken(line.addQrData)) {
+          final token = await _lookupQrTokenFromStockDetail(
+            entryStockId: line.entryStockId,
+            stockDisplayId: line.stockDisplayId,
+          );
+          if (token != null && mounted) {
+            setState(() => line.addQrData = token);
+          }
+        }
         await _refreshAvailableStockForLine(line);
       } else {
         setState(() {
@@ -2289,6 +3125,28 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     if (sessionId.isEmpty) return const [];
 
     final trimmed = query.trim();
+    final cacheKey = trimmed.toLowerCase();
+    final cached = _stockSearchCache[cacheKey];
+    if (cached != null) return cached;
+
+    final inflight = _stockSearchInFlight[cacheKey];
+    if (inflight != null) return inflight;
+
+    final future = _fetchStockSearchUncached(trimmed, sessionId);
+    _stockSearchInFlight[cacheKey] = future;
+    try {
+      final items = await future;
+      _stockSearchCache[cacheKey] = items;
+      return items;
+    } finally {
+      _stockSearchInFlight.remove(cacheKey);
+    }
+  }
+
+  Future<List<StockItemModel>> _fetchStockSearchUncached(
+    String trimmed,
+    String sessionId,
+  ) async {
     final params = <String, dynamic>{
       'get_all': false,
       // Short prefixes (e.g. "PI") need a wider page — server often ignores
@@ -2337,23 +3195,33 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       // Short prefixes often get a useless first page from the server.
       // Fall back to a wider unfiltered page and filter locally.
       if (ranked.isEmpty && trimmed.length <= 2) {
-        final broadResponse = await webApi.fetchInvoiceList(
-          endpointPath: EndPoint.stockList.path,
-          userDetails: ApiRequestHelper.jsonRpcCall({
-            'get_all': false,
-            'limit': 500,
-            'offset': 0,
-          }),
-          sessionId: sessionId,
-          logResponseBody: false,
-          timeout: const Duration(seconds: 45),
-        );
-        if (broadResponse.statusCode == 200) {
-          final broadBody = jsonDecode(broadResponse.body);
-          if (broadBody is Map<String, dynamic>) {
-            ranked = rank(StockItemModel.parseList(broadBody));
+        final broadKey = '';
+        final broadCached = _stockSearchCache[broadKey];
+        List<StockItemModel> broadItems;
+        if (broadCached != null) {
+          broadItems = broadCached;
+        } else {
+          final broadResponse = await webApi.fetchInvoiceList(
+            endpointPath: EndPoint.stockList.path,
+            userDetails: ApiRequestHelper.jsonRpcCall({
+              'get_all': false,
+              'limit': 500,
+              'offset': 0,
+            }),
+            sessionId: sessionId,
+            logResponseBody: false,
+            timeout: const Duration(seconds: 45),
+          );
+          broadItems = const [];
+          if (broadResponse.statusCode == 200) {
+            final broadBody = jsonDecode(broadResponse.body);
+            if (broadBody is Map<String, dynamic>) {
+              broadItems = StockItemModel.parseList(broadBody);
+              _stockSearchCache[broadKey] = broadItems;
+            }
           }
         }
+        ranked = rank(broadItems);
       }
 
       if (ranked.isNotEmpty) return ranked;
@@ -2381,6 +3249,161 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         .toList(growable: false);
     if (exact.isNotEmpty) return exact;
     return items.where((s) => _sameMedicine(s, target)).toList(growable: false);
+  }
+
+  /// True when [raw] is a real barcode/UID — not a bare stock id.
+  /// Numeric-only qr_data hangs Laravel `add_to_invoice` (barcode search).
+  bool _isUsableQrToken(String? raw) {
+    final token = (raw ?? '').trim();
+    if (token.isEmpty) return false;
+    if (RegExp(r'^\d+$').hasMatch(token)) return false;
+    return true;
+  }
+
+  String? _qrTokenFromFlutterStock(StockItemModel? stock) {
+    if (stock == null) return null;
+    final token = (stock.qrToken ?? '').trim();
+    if (_isUsableQrToken(token)) return token;
+    return null;
+  }
+
+  /// Resolve barcode/UID via `get_stock` when the list row omitted it.
+  Future<String?> _lookupQrTokenFromStockDetail({
+    int? entryStockId,
+    int? stockDisplayId,
+  }) async {
+    final id = entryStockId ?? stockDisplayId;
+    if (id == null || id <= 0) return null;
+    final login = context.read<LoginViewmodel>();
+    final sessionId = login.sessionId ?? '';
+    if (sessionId.isEmpty) return null;
+    try {
+      final response = await WebApiImpl().fetchInvoiceList(
+        endpointPath: EndPoint.stockDetail.path,
+        userDetails: ApiRequestHelper.jsonRpcCall({
+          'id': id,
+          'stock_id': id,
+          'entry_stock_id': id,
+          // Without limit the API returns a full stock page (~70KB) and
+          // may bury the matched row; keep a tight window for line_uid.
+          'limit': 1,
+          'get_all': false,
+        }),
+        sessionId: sessionId,
+        timeout: const Duration(seconds: 20),
+        logResponseBody: false,
+      );
+      if (response.statusCode != 200) return null;
+      final body = jsonDecode(response.body);
+      if (body is! Map<String, dynamic>) return null;
+      final items = StockItemModel.parseList(body);
+      // Prefer the row matching the requested id — list payloads can put
+      // unrelated stocks first when limit filtering is ignored.
+      StockItemModel? matched;
+      for (final s in items) {
+        if (s.entryStockId == id ||
+            s.stockDisplayId == id ||
+            s.stockId == id) {
+          matched = s;
+          break;
+        }
+      }
+      matched ??= items.isNotEmpty ? items.first : null;
+      if (matched != null) {
+        final token = _qrTokenFromFlutterStock(matched);
+        if (token != null) return token;
+      }
+      // Flat single-record payloads.
+      final result = body['result'];
+      final root = result is Map
+          ? Map<String, dynamic>.from(result)
+          : body;
+      final data = root['data'];
+      final map = data is Map
+          ? Map<String, dynamic>.from(data)
+          : (root['stock'] is Map
+              ? Map<String, dynamic>.from(root['stock'] as Map)
+              : root);
+      for (final key in const [
+        'line_uid',
+        'uid',
+        'qr_data',
+        'product_barcode',
+        'barcode',
+        'default_code',
+      ]) {
+        final v = map[key]?.toString().trim();
+        if (_isUsableQrToken(v)) return v;
+      }
+      // Nested items[0] / stock_list[0] when parseList missed line_uid keys.
+      for (final listKey in const ['items', 'stock_list', 'stocks', 'data']) {
+        final list = map[listKey] ?? root[listKey] ??
+            (data is Map ? data[listKey] : null);
+        if (list is! List || list.isEmpty) continue;
+        for (final row in list) {
+          if (row is! Map) continue;
+          final rowMap = Map<String, dynamic>.from(row);
+          final rowId = int.tryParse(
+            '${rowMap['id'] ?? rowMap['stock_id'] ?? rowMap['entry_stock_id'] ?? ''}',
+          );
+          if (rowId != null && rowId != id && items.length > 1) continue;
+          for (final key in const [
+            'line_uid',
+            'uid',
+            'qr_data',
+            'product_barcode',
+            'barcode',
+            'default_code',
+          ]) {
+            final v = rowMap[key]?.toString().trim();
+            if (_isUsableQrToken(v)) return v;
+          }
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) debugPrint('get_stock token lookup: $e');
+    }
+    return null;
+  }
+
+  /// Best Flutter stock row for committing an Add-a-line / label line.
+  Future<StockItemModel?> _resolveFlutterStockForCommit(_BillLine line) async {
+    if (line.entryStockId != null || line.stockDisplayId != null) {
+      final product = (line.product ?? '').trim();
+      final rows = product.isNotEmpty
+          ? await _stockRowsForProduct(product)
+          : await _fetchStockSearch('');
+      for (final s in rows) {
+        if (line.entryStockId != null &&
+            s.entryStockId != null &&
+            s.entryStockId == line.entryStockId) {
+          return s;
+        }
+        if (line.stockDisplayId != null &&
+            (s.stockDisplayId == line.stockDisplayId ||
+                s.stockId == line.stockDisplayId)) {
+          return s;
+        }
+      }
+    }
+    final product = (line.product ?? '').trim();
+    if (product.isEmpty) return null;
+    final rows = await _stockRowsForProduct(product);
+    return _matchStockForAvailable(line, rows) ??
+        _exactStockMatch(line, rows) ??
+        _pickBestStockRow(
+          rows.where((s) {
+            if ((line.batch ?? '').trim().isNotEmpty &&
+                !_fieldEquals(s.batch, line.batch)) {
+              return false;
+            }
+            if ((line.potency ?? '').trim().isNotEmpty &&
+                !_potencyEquals(s.potency, line.potency)) {
+              return false;
+            }
+            return true;
+          }).toList(),
+        );
   }
 
   Future<void> _enrichOptionsForProduct(String? product) async {
@@ -2414,28 +3437,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       line.product = name.isEmpty ? null : name;
       if (productChanged) {
         line.clearRelatedExceptProduct();
-        line.stockDisplayId = null;
-        line.entryStockId = null;
-        line.addQrData = null;
-        line.addQrDataAlt = null;
+        line.clearStockDerivedFields();
       }
-      if (stock.stockId != null) {
-        line.stockDisplayId = stock.stockId;
-      }
-      if (stock.entryStockId != null) {
-        line.entryStockId = stock.entryStockId;
-      }
-      // Available Stock waits until potency + company + batch + pack match.
+      // Do not bind entry/QR/Available Stock yet — wait until BATCH is chosen.
+      line.stockDisplayId = null;
+      line.entryStockId = null;
+      line.addQrData = null;
+      line.addQrDataAlt = null;
       line.availableStock = null;
       line.warehouseStockBase = null;
       line.revision++;
       _addOpt(_products, _productKeys, name);
     });
 
-    await _applyWebsiteStockId(line);
     await _enrichOptionsForProduct(line.product);
-    if (!mounted) return;
-    await _refreshAvailableStockForLine(line);
     if (!mounted) return;
     _recalculate();
   }
@@ -2588,9 +3603,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       }
     }
 
+    // BATCH must stay editable even when stock rows omit batch (or Laravel
+    // stored HSN in batch). Always allow current + pool + free-text create.
+    final allowFreePick = title == 'BATCH' ||
+        !(line.fromStock && product.isNotEmpty);
+
     // From stock + product: only values from that medicine's stock rows.
-    // Otherwise (free-text / no product): master + pool create lists.
-    if (!(line.fromStock && product.isNotEmpty)) {
+    // Otherwise (free-text / no product / BATCH): master + pool create lists.
+    if (allowFreePick) {
       for (final o in fallbackOptions) {
         final v = o.trim();
         if (v.isEmpty) continue;
@@ -2603,11 +3623,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       }
     }
 
-    if (options.isEmpty) {
-      _toast('No $title options available');
-      return;
-    }
-
+    // Always surface the current value so the picker can clear / change it.
     final current = switch (title) {
       'Potency' => line.potency,
       'Company' => line.company,
@@ -2618,6 +3634,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       'Rack' => line.rack,
       _ => null,
     };
+    final seed = (current ?? '').trim();
+    if (seed.isNotEmpty && optionKeys.add(seed.toLowerCase())) {
+      options.insert(0, seed);
+    }
+
+    if (options.isEmpty) {
+      if (title == 'BATCH') {
+        // Empty stock batches — still open picker so user can type a batch.
+        options.add('');
+      } else {
+        _toast('No $title options available');
+        return;
+      }
+    }
 
     final picked = await _pickLineValue(
       title: title,
@@ -2629,26 +3659,207 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     if (picked == null || !mounted) return;
 
     setState(() {
-      assignField(picked.isEmpty ? null : picked);
+      final next = picked.isEmpty ? null : picked;
+      final prev = (current ?? '').trim();
+      final changed = prev.toLowerCase() != (next ?? '').trim().toLowerCase();
+      // Identity picks (not Qty/discount): keep Product only, then re-apply
+      // the field just chosen. A batch may belong to a different potency/pack.
+      if (line.fromStock &&
+          changed &&
+          (title == 'Potency' ||
+              title == 'Company' ||
+              title == 'Pack' ||
+              title == 'BATCH')) {
+        line.clearRelatedExceptProduct();
+        line.clearStockDerivedFields();
+        assignField(next);
+      } else {
+        assignField(next);
+      }
       line.revision++;
     });
 
-    // Potency → Group / Tax / HSN (same with From stock on or off).
     if (title == 'Potency') {
-      await _syncLineFromStock(line, potencyOnly: true);
-      await _maybeApplyLineDiscount(line);
-    } else if (title == 'Company' ||
-        title == 'Group' ||
-        title == 'Pack' ||
-        title == 'BATCH') {
-      if (line.fromStock &&
-          (title == 'Company' || title == 'Pack' || title == 'BATCH')) {
-        await _refreshAvailableStockForLine(line);
+      // From stock: wait for BATCH before filling manuf/MRP/Available Stock.
+      // Free-text: still fill Group / HSN / Tax from potency master.
+      if (!line.fromStock) {
+        await _syncLineFromStock(line, potencyOnly: true);
       }
+      await _maybeApplyLineDiscount(line);
+    } else if (title == 'BATCH' &&
+        picked.isNotEmpty &&
+        line.fromStock) {
+      // BATCH drives the rest: potency/pack/company/manuf/MRP/Available Stock
+      // come from that stock row (may differ from previous line values).
+      await _applyBatchManufExpiryAndMrp(line);
+      await _maybeApplyLineDiscount(line);
+    } else if (title == 'Company' || title == 'Pack' || title == 'Group') {
       await _maybeApplyLineDiscount(line);
     } else {
       _recalculate();
     }
+  }
+
+  String? _formatStockDateDisplay(String? raw) {
+    final t = (raw ?? '').trim();
+    if (t.isEmpty) return null;
+    if (RegExp(r'^\d{1,2}[/\-.]\d{2,4}$').hasMatch(t)) {
+      final parsed = StockDateParser.tryParse(t);
+      if (parsed == null || parsed.isEmpty) return t;
+      final parts = parsed.split('/');
+      if (parts.length == 3) return '${parts[1]}/${parts[2]}';
+      return parsed;
+    }
+    return StockDateParser.tryParse(t) ?? t;
+  }
+
+  /// After BATCH is chosen: match by product + batch only (ignore previous
+  /// potency/pack — that batch may use different ones), then fill the full
+  /// stock row + Available Stock. Save restocks old entry and re-adds new.
+  Future<void> _applyBatchManufExpiryAndMrp(_BillLine line) async {
+    final product = (line.product ?? '').trim();
+    final batch = (line.batch ?? '').trim();
+    if (product.isEmpty || batch.isEmpty) return;
+
+    var rows = await _stockRowsForProduct(product);
+    if (!mounted) return;
+    // Widen search when product page missed this batch.
+    if (rows.isEmpty ||
+        !rows.any((s) => _fieldEquals(s.batch, line.batch))) {
+      final extra = await _fetchStockSearch('$product $batch');
+      if (!mounted) return;
+      if (extra.isNotEmpty) {
+        final key = product.toLowerCase();
+        final prior = _stockSearchCache[key] ?? const <StockItemModel>[];
+        final seen = <int>{
+          for (final s in prior)
+            if (s.entryStockId != null) s.entryStockId!,
+        };
+        final merged = [...prior];
+        for (final s in extra) {
+          final id = s.entryStockId;
+          if (id != null && id > 0 && !seen.add(id)) continue;
+          merged.add(s);
+        }
+        _stockSearchCache[key] = merged;
+        rows = merged
+            .where((s) => _sameMedicine(s, product))
+            .toList(growable: false);
+      }
+    }
+    if (rows.isEmpty) {
+      if (kDebugMode) {
+        debugPrint(
+          'applyBatch: no stock rows for "$product" batch="$batch"',
+        );
+      }
+      _toast('No stock found for batch $batch');
+      return;
+    }
+
+    // Product + batch only — do not require current potency/pack/company.
+    final matches = <StockItemModel>[];
+    for (final s in rows) {
+      if (_fieldEquals(s.batch, line.batch)) matches.add(s);
+    }
+    if (matches.isEmpty) {
+      if (kDebugMode) {
+        debugPrint(
+          'applyBatch: no stock entry for "$product" batch="$batch" '
+          '(ignored line potency/pack)',
+        );
+      }
+      _toast('No stock found for batch $batch');
+      return;
+    }
+
+    final variants = <String, StockItemModel>{};
+    for (final s in matches) {
+      final manuf = _formatStockDateDisplay(s.mfd) ?? '';
+      final expiry = _formatStockDateDisplay(s.exp) ?? '';
+      final key = '$manuf|$expiry';
+      variants.putIfAbsent(key, () => s);
+    }
+
+    StockItemModel chosen = variants.values.first;
+    if (variants.length >= 2) {
+      final labels = variants.entries.map((e) {
+        final parts = e.key.split('|');
+        final manuf = parts.isNotEmpty && parts[0].isNotEmpty ? parts[0] : '—';
+        final exp = parts.length > 1 && parts[1].isNotEmpty ? parts[1] : '—';
+        return 'MFD $manuf · EXP $exp';
+      }).toList();
+      final pickedLabel = await _pickLineValue(
+        title: 'Manufacture / Expiry',
+        options: labels,
+        selected: null,
+      );
+      if (pickedLabel == null || !mounted) return;
+      final idx = labels.indexOf(pickedLabel);
+      if (idx >= 0) {
+        chosen = variants.values.elementAt(idx);
+      }
+    }
+
+    String? money(double? v) {
+      if (v == null) return null;
+      return v == v.roundToDouble()
+          ? v.toInt().toString()
+          : v.toStringAsFixed(2);
+    }
+
+    // Resolve QR so Save can restock old + add_to_invoice new batch.
+    var token = (chosen.qrToken ?? '').trim();
+    if (!_isUsableQrToken(token)) {
+      token = (await _lookupQrTokenFromStockDetail(
+            entryStockId: chosen.entryStockId,
+            stockDisplayId: chosen.stockId,
+          ))
+              ?.trim() ??
+          '';
+    }
+    if (!mounted) return;
+
+    setState(() {
+      // Full row from this batch — overwrite potency/pack/company when they
+      // differ from the previous selection on the line.
+      _applyStockToLine(
+        line,
+        chosen,
+        preservePotency: false,
+        preserveProduct: true,
+      );
+      line.batch = batch;
+      if (_isUsableQrToken(token)) {
+        line.addQrData = token;
+      }
+      line.manuf = _formatStockDateDisplay(chosen.mfd) ?? line.manuf;
+      line.expiry = _formatStockDateDisplay(chosen.exp) ?? line.expiry;
+      final mrpText = money(chosen.mrp);
+      if (mrpText != null && mrpText.isNotEmpty) {
+        line.mrp = mrpText;
+      }
+      // Available Stock = this batch entry only (minus qty reserved on bill).
+      final remaining = chosen.entrySellableQty;
+      if (remaining != null && remaining >= 0) {
+        final reserved = _reservedQtyForStockIdentity(line);
+        line.warehouseStockBase = remaining;
+        line.availableStock = _formatAvailableAfterReserve(line, remaining) ??
+            (remaining == remaining.roundToDouble()
+                ? remaining.toInt().toString()
+                : remaining.toStringAsFixed(2));
+        if (kDebugMode) {
+          debugPrint(
+            'applyBatch: $product batch=$batch entry=${chosen.entryStockId} '
+            'potency=${chosen.potency} pack=${chosen.packing} '
+            'qr=${(line.addQrData ?? '').trim()} remaining=$remaining '
+            'reserved=$reserved available=${line.availableStock}',
+          );
+        }
+      }
+      line.revision++;
+      _recalcLinePrices(line);
+    });
   }
 
   Future<void> _pickPotencyForLine(_BillLine line) async {
@@ -2773,6 +3984,11 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     } else if (data.productId != null) {
       line.stockDisplayId ??= data.productId;
     }
+    // Do not fall back to bare stock ids — Laravel add_to_invoice hangs on
+    // numeric-only qr_data. Save resolves barcode via get_stock / website form.
+    if (!_isUsableQrToken(line.addQrData)) {
+      line.addQrData = null;
+    }
     final stock = data.availableStock ?? data.stockQty;
     if (stock != null && stock >= 0) {
       // Remember warehouse so Qty edits can raise/lower Available Stock.
@@ -2805,6 +4021,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       line.serverInvoiceId = invoiceId;
       _serverInvoiceId = invoiceId;
     }
+    _markLineStockCommitted(line);
   }
 
   void _addOrUpdateLineFromQr(
@@ -3283,6 +4500,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     _NamedOption? selected,
     required Future<void> Function(String name) onCreate,
     bool matchContains = false,
+    /// Optional website/API search while typing (e.g. customers master).
+    Future<List<_NamedOption>> Function(String query)? remoteSearch,
   }) async {
     _dismissKeyboard();
 
@@ -3295,10 +4514,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       ),
       builder: (ctx) {
         var query = '';
+        var liveOptions = List<_NamedOption>.from(options);
+        var searchGen = 0;
+        var isSearching = false;
+        Timer? debounce;
         return StatefulBuilder(
           builder: (ctx, setModal) {
             final q = query.trim().toLowerCase();
-            final filtered = options
+            final filtered = liveOptions
                 .where((o) {
               if (q.isEmpty) return true;
               final name = o.name.toLowerCase();
@@ -3306,9 +4529,69 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
             })
                 .toList(growable: false);
             final canCreate = query.trim().isNotEmpty &&
-                !options.any(
+                !liveOptions.any(
                       (o) => o.name.toLowerCase() == query.trim().toLowerCase(),
                 );
+            // Avoid flashing "No matches" while the website search is in flight.
+            final showSearching = remoteSearch != null &&
+                query.trim().isNotEmpty &&
+                isSearching &&
+                filtered.isEmpty;
+
+            Future<void> runRemoteSearch(String raw) async {
+              final search = remoteSearch;
+              if (search == null) return;
+              final gen = ++searchGen;
+              final needle = raw.trim();
+              if (needle.isEmpty) {
+                if (ctx.mounted) {
+                  setModal(() => isSearching = false);
+                }
+                return;
+              }
+              if (ctx.mounted) setModal(() => isSearching = true);
+              try {
+                final extra = await search(needle);
+                if (!ctx.mounted || gen != searchGen) return;
+                if (kDebugMode) {
+                  debugPrint(
+                    'pick remoteSearch q=$needle got=${extra.length}'
+                    '${extra.isEmpty ? '' : ' first=${extra.first.name}'}',
+                  );
+                }
+                setModal(() {
+                  if (extra.isNotEmpty) {
+                    final byKey = <String, _NamedOption>{
+                      for (final o in liveOptions)
+                        '${o.id ?? ''}|${o.name.toLowerCase()}': o,
+                    };
+                    for (final o in extra) {
+                      final name = o.name.trim();
+                      if (name.isEmpty) continue;
+                      final key = '${o.id ?? ''}|${name.toLowerCase()}';
+                      final existing = byKey[key];
+                      byKey[key] = existing == null
+                          ? o
+                          : existing.copyWith(id: o.id ?? existing.id);
+                      byKey['|${name.toLowerCase()}'] = byKey[key]!;
+                    }
+                    liveOptions = byKey.values.toSet().toList()
+                      ..sort(
+                        (a, b) => a.name
+                            .toLowerCase()
+                            .compareTo(b.name.toLowerCase()),
+                      );
+                  }
+                  if (gen == searchGen) isSearching = false;
+                });
+              } catch (e) {
+                if (kDebugMode) debugPrint('pick remoteSearch: $e');
+                if (ctx.mounted && gen == searchGen) {
+                  setModal(() => isSearching = false);
+                }
+              }
+            }
+
             return Padding(
               padding: EdgeInsets.only(
                 bottom: MediaQuery.viewInsetsOf(ctx).bottom,
@@ -3332,11 +4615,22 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                                 ),
                               ),
                             ),
-                            if (options.isNotEmpty)
+                            if (isSearching)
+                              const Padding(
+                                padding: EdgeInsets.only(right: 8),
+                                child: SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                ),
+                              )
+                            else if (liveOptions.isNotEmpty)
                               Padding(
                                 padding: const EdgeInsets.only(right: 4),
                                 child: Text(
-                                  '${filtered.length}/${options.length}',
+                                  '${filtered.length}/${liveOptions.length}',
                                   style: TextStyle(
                                     color: sectionTextMuted,
                                     fontSize: 14,
@@ -3344,7 +4638,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                                 ),
                               ),
                             TextButton(
-                              onPressed: () => Navigator.pop(ctx),
+                              onPressed: () {
+                                debounce?.cancel();
+                                Navigator.pop(ctx);
+                              },
                               child: const Text('Close'),
                             ),
                           ],
@@ -3356,7 +4653,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                           autofocus: true,
                           style: const TextStyle(color: sectionText),
                           decoration: InputDecoration(
-                            hintText: 'Search or type to create…',
+                            hintText: remoteSearch != null
+                                ? 'Type to search website…'
+                                : 'Search or type to create…',
                             hintStyle: TextStyle(
                               color: sectionTextMuted,
                             ),
@@ -3370,10 +4669,30 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                               borderRadius: BorderRadius.circular(10),
                             ),
                           ),
-                          onChanged: (v) => setModal(() => query = v),
+                          onChanged: (v) {
+                            setModal(() {
+                              query = v;
+                              if (remoteSearch != null &&
+                                  v.trim().isNotEmpty) {
+                                // Show spinner immediately so we never flash
+                                // "No matches" before the debounced fetch.
+                                isSearching = true;
+                              } else {
+                                isSearching = false;
+                              }
+                            });
+                            debounce?.cancel();
+                            if (remoteSearch == null) return;
+                            final needle = v.trim();
+                            if (needle.isEmpty) return;
+                            debounce = Timer(
+                              const Duration(milliseconds: 400),
+                              () => unawaited(runRemoteSearch(needle)),
+                            );
+                          },
                         ),
                       ),
-                      if (canCreate)
+                      if (canCreate && !isSearching)
                         ListTile(
                           leading: const Icon(Icons.add, color: const Color(0xFF00BCF8)),
                           title: Text(
@@ -3383,12 +4702,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                               fontWeight: FontWeight.w700,
                             ),
                           ),
-                          onTap: () async {
+                          // Pop immediately with the name — never await network
+                          // here or the sheet can dismiss without a result and
+                          // the Customer field stays empty.
+                          onTap: () {
+                            debounce?.cancel();
                             final name = query.trim();
-                            await onCreate(name);
-                            if (ctx.mounted) {
-                              Navigator.pop(ctx, _NamedOption(name: name));
-                            }
+                            if (name.isEmpty) return;
+                            Navigator.pop(ctx, _NamedOption(name: name));
                           },
                         ),
                       ListTile(
@@ -3398,17 +4719,39 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                             color: sectionTextMuted,
                           ),
                         ),
-                        onTap: () =>
-                            Navigator.pop(ctx, const _NamedOption(name: '')),
+                        onTap: () {
+                          debounce?.cancel();
+                          Navigator.pop(ctx, const _NamedOption(name: ''));
+                        },
                       ),
                       const Divider(color: sectionCardBorder),
                       Expanded(
                         child: filtered.isEmpty
                             ? Center(
-                          child: Text(
+                          child: showSearching
+                              ? Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const SizedBox(
+                                      width: 28,
+                                      height: 28,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.5,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Text(
+                                      'Searching…',
+                                      style: TextStyle(
+                                        color: sectionTextMuted,
+                                      ),
+                                    ),
+                                  ],
+                                )
+                              : Text(
                             canCreate
                                 ? 'No matches — create above'
-                                : options.isEmpty
+                                : liveOptions.isEmpty
                                 ? 'No saved options — type to create'
                                 : 'Start typing…',
                             style: const TextStyle(color: sectionTextMuted),
@@ -3433,7 +4776,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                                 color: const Color(0xFF00BCF8),
                               )
                                   : null,
-                              onTap: () => Navigator.pop(ctx, item),
+                              onTap: () {
+                                debounce?.cancel();
+                                Navigator.pop(ctx, item);
+                              },
                             );
                           },
                         ),
@@ -3449,6 +4795,24 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     );
     // Autofocused search field in the sheet dumps focus onto Address when closed.
     if (mounted) _dismissKeyboardAfterFrame();
+
+    // Fire create side-effects without blocking the returned selection so the
+    // Customer / name field can update immediately.
+    final created = result;
+    if (created != null &&
+        created.name.trim().isNotEmpty &&
+        !options.any(
+          (o) => o.name.toLowerCase() == created.name.trim().toLowerCase(),
+        )) {
+      final createdName = created.name.trim();
+      unawaited(() async {
+        try {
+          await onCreate(createdName);
+        } catch (e) {
+          if (kDebugMode) debugPrint('pickOrCreate onCreate: $e');
+        }
+      }());
+    }
     return result;
   }
 
@@ -3626,12 +4990,15 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         .toList(growable: false);
     if (pending.isEmpty) return true;
 
-    final sid = await _odooSessionId();
     final flutterSid = login.sessionId ?? '';
     if (flutterSid.isEmpty) {
       _toast('Session expired. Please log in again.');
       return false;
     }
+    // Fast Save (Laravel): skip website Odoo session lookup — add_to_invoice
+    // only needs the Flutter bearer token.
+    final sid =
+        AppConfig.odooRpcEnabled ? await _odooSessionId() : flutterSid;
     final odooSid = sid.isNotEmpty ? sid : flutterSid;
 
     var moveId = _serverInvoiceId;
@@ -3648,69 +5015,128 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
       // Free-text line: write without stock_entry_id / stock deduction.
       if (!line.fromStock) {
-        if (moveId == null || moveId <= 0) {
-          _toast(
-            'Line ${i + 1}: save a stock/QR product first, then add manual lines.',
+        // Laravel path: try matching stock and commit via add_to_invoice.
+        if (!AppConfig.odooRpcEnabled) {
+          final flutterStock = await _resolveFlutterStockForCommit(line);
+          if (flutterStock != null) {
+            line.stockDisplayId ??= flutterStock.stockDisplayId;
+            line.entryStockId ??= flutterStock.entryStockId;
+            var token = _qrTokenFromFlutterStock(flutterStock);
+            token ??= await _lookupQrTokenFromStockDetail(
+              entryStockId: flutterStock.entryStockId,
+              stockDisplayId:
+                  flutterStock.stockDisplayId ?? flutterStock.stockId,
+            );
+            if (_isUsableQrToken(token) ||
+                (flutterStock.entryStockId != null &&
+                    flutterStock.entryStockId! > 0)) {
+              line.fromStock = true;
+              if (_isUsableQrToken(token)) {
+                line.addQrData = token;
+              }
+              // Fall through to Path A / stock_id / website form below.
+            } else {
+              _toast(
+                'Line ${i + 1}: could not find stock barcode for '
+                '${line.product ?? 'product'}. Pick From stock or scan QR.',
+              );
+              return false;
+            }
+          } else {
+            _toast(
+              'Line ${i + 1}: free-text lines need a matching stock item '
+              'when Odoo is off. Turn on From stock or scan the product.',
+            );
+            return false;
+          }
+        } else {
+          final manualMoveId = moveId;
+          if (manualMoveId == null || manualMoveId <= 0) {
+            _toast(
+              'Line ${i + 1}: save a stock/QR product first, then add manual lines.',
+            );
+            return false;
+          }
+          final unit = InvoiceCalcHelper.parseNum(line.mrp);
+          final disc = InvoiceCalcHelper.parseNum(line.discount);
+          final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
+            InvoiceCalcHelper.parseNum(line.tax),
           );
-          return false;
-        }
-        final unit = InvoiceCalcHelper.parseNum(line.mrp);
-        final disc = InvoiceCalcHelper.parseNum(line.discount);
-        final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
-          InvoiceCalcHelper.parseNum(line.tax),
-        );
-        final ok = await OdooRpcHelper.addManualLineToCustomerInvoice(
-          odooSid,
-          invoiceId: moveId,
-          productName: line.product ?? '',
-          quantity: qty,
-          potency: line.potency,
-          company: line.company,
-          pack: line.pack,
-          group: line.group,
-          batch: line.batch,
-          hsn: line.hsn,
-          rack: line.rack,
-          mfd: line.manuf,
-          expiry: line.expiry,
-          priceUnit: unit > 0 ? unit : null,
-          discount: disc > 0 ? disc : null,
-          taxPercent: taxPct,
-        );
-        if (!ok) {
-          _toast(
-            'Line ${i + 1}: could not add ${line.product ?? 'product'} to bill.',
+          final ok = await OdooRpcHelper.addManualLineToCustomerInvoice(
+            odooSid,
+            invoiceId: manualMoveId,
+            productName: line.product ?? '',
+            quantity: qty,
+            potency: line.potency,
+            company: line.company,
+            pack: line.pack,
+            group: line.group,
+            batch: line.batch,
+            hsn: line.hsn,
+            rack: line.rack,
+            mfd: line.manuf,
+            expiry: line.expiry,
+            priceUnit: unit > 0 ? unit : null,
+            discount: disc > 0 ? disc : null,
+            taxPercent: taxPct,
           );
-          return false;
+          if (!ok) {
+            _toast(
+              'Line ${i + 1}: could not add ${line.product ?? 'product'} to bill.',
+            );
+            return false;
+          }
+          line.serverCommitted = true;
+          line.serverCommittedQty = qty;
+          line.addedThisSession = true;
+          line.rpcAdjustedItemQty = false;
+          line.serverInvoiceId = moveId;
+          _markLineStockCommitted(line);
+          _invoiceCommittedOnServer = true;
+          continue;
         }
-        line.serverCommitted = true;
-        line.serverCommittedQty = qty;
-        line.addedThisSession = true;
-        line.rpcAdjustedItemQty = false;
-        line.serverInvoiceId = moveId;
-        _invoiceCommittedOnServer = true;
-        continue;
       }
 
       final existingToken = (line.addQrData ?? '').trim();
-      final stockRow = existingToken.isNotEmpty
-          ? null
-          : await OdooRpcHelper.findEntryStockRow(
-        odooSid,
-        stockDisplayId: line.stockDisplayId,
-        medicine: line.product,
-        batch: line.batch,
-        potency: line.potency,
-      );
+      final hasUsableToken = _isUsableQrToken(existingToken);
+      Map<String, dynamic>? stockRow;
+      // Fast Save: skip stock RPC / list lookup when line_uid is already set.
+      if (!hasUsableToken &&
+          existingToken.isEmpty &&
+          AppConfig.odooRpcEnabled) {
+        stockRow = await OdooRpcHelper.findEntryStockRow(
+          odooSid,
+          stockDisplayId: line.stockDisplayId,
+          entryStockId: line.entryStockId,
+          medicine: line.product,
+          batch: line.batch,
+          potency: line.potency,
+        );
+      }
+
+      // Laravel: resolve QR token from Flutter stock list when missing.
+      StockItemModel? flutterStock;
+      if (!hasUsableToken && existingToken.isEmpty) {
+        flutterStock = await _resolveFlutterStockForCommit(line);
+        if (flutterStock != null) {
+          line.stockDisplayId ??= flutterStock.stockDisplayId;
+          line.entryStockId ??= flutterStock.entryStockId;
+        }
+      }
 
       if (stockRow != null) {
         final display = OdooRpcHelper.displayIdFromEntryStockRow(stockRow);
         if (display != null) line.stockDisplayId = display;
       }
 
-      String? token = existingToken.isNotEmpty ? existingToken : null;
+      String? token =
+          _isUsableQrToken(existingToken) ? existingToken.trim() : null;
+      if (token == null) {
+        token = _qrTokenFromFlutterStock(flutterStock);
+      }
       if (token == null && stockRow != null) {
         for (final key in const [
+          'line_uid',
           'product_barcode',
           'barcode',
           'qr_data',
@@ -3719,51 +5145,62 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           'default_code',
         ]) {
           final v = stockRow[key]?.toString().trim();
-          if (v != null && v.isNotEmpty && v != 'false') {
+          if (_isUsableQrToken(v)) {
             token = v;
             break;
           }
         }
       }
-
-      // Path A: Flutter add_to_invoice (QR / barcode).
-      if (token != null && token.isNotEmpty) {
-        final qtyValue = qty == qty.roundToDouble() ? qty.toInt() : qty;
-        final disc = InvoiceCalcHelper.parseNum(line.discount);
-        final mrp = InvoiceCalcHelper.parseNum(line.mrp);
-        final params = <String, dynamic>{
-          if (moveId != null && moveId > 0) 'invoice_id': moveId,
-          'invoice_number': _invoiceNumber.trim(),
-          'qr_data': token,
-          'quantity': qtyValue,
-        };
-        final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
-          InvoiceCalcHelper.parseNum(line.tax),
+      if (token == null && !hasUsableToken) {
+        token = await _lookupQrTokenFromStockDetail(
+          entryStockId: line.entryStockId ?? flutterStock?.entryStockId,
+          stockDisplayId: line.stockDisplayId ??
+              flutterStock?.stockDisplayId ??
+              flutterStock?.stockId,
         );
-        params['tax_percent'] = taxPct;
-        params['tax'] = taxPct;
-        params['gst'] = taxPct;
-        params['gst_percent'] = taxPct;
-        if (disc > 0) {
-          params['discount'] = disc;
-          params['dis2_percent'] = disc;
-          params['discount_percent'] = disc;
+        if (token != null) {
+          line.addQrData = token;
+          if (kDebugMode) {
+            debugPrint(
+              'commit line ${i + 1}: resolved line_uid via get_stock',
+            );
+          }
+        } else if (kDebugMode) {
+          debugPrint(
+            'commit line ${i + 1}: no line_uid for '
+            'entry=${line.entryStockId ?? flutterStock?.entryStockId} '
+            'stock=${line.stockDisplayId ?? flutterStock?.stockId}',
+          );
         }
-        if (mrp > 0) {
-          params['mrp'] = mrp;
-          params['price_unit'] = mrp;
-        }
+      }
+
+      final qtyValue = qty == qty.roundToDouble() ? qty.toInt() : qty;
+      final disc = InvoiceCalcHelper.parseNum(line.discount);
+      final mrp = InvoiceCalcHelper.parseNum(line.mrp);
+      final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
+        InvoiceCalcHelper.parseNum(line.tax),
+      );
+
+      Future<bool> tryAddToInvoice(Map<String, dynamic> params) async {
         if (kDebugMode) {
           debugPrint('save add_to_invoice line ${i + 1}: $params');
         }
-
         try {
           final response = await webApi.addMedicineQty(
             userDetails: ApiRequestHelper.jsonRpcCall(params),
             sessionId: flutterSid,
+            timeout: const Duration(seconds: 25),
           );
           if (response.statusCode != 200) {
-            _toast('Line ${i + 1}: add failed (HTTP ${response.statusCode})');
+            if (kDebugMode) {
+              final snippet = response.body.length > 240
+                  ? '${response.body.substring(0, 240)}…'
+                  : response.body;
+              debugPrint(
+                'add_to_invoice HTTP ${response.statusCode} line ${i + 1}: '
+                '$snippet',
+              );
+            }
             return false;
           }
           final body = json.decode(response.body);
@@ -3773,14 +5210,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
               body is Map<String, dynamic> ? body : const {},
               fallback: 'Failed to add product to bill',
             );
-            _toast('Line ${i + 1}: $message');
+            if (kDebugMode) {
+              debugPrint('add_to_invoice fail line ${i + 1}: $message');
+            }
             return false;
           }
 
           line.serverCommitted = true;
           line.serverCommittedQty = qty;
           line.addedThisSession = true;
-          line.addQrData = token;
+          final usedToken = params['qr_data']?.toString();
+          if (_isUsableQrToken(usedToken)) {
+            line.addQrData = usedToken!.trim();
+          }
+          _markLineStockCommitted(line);
           _invoiceCommittedOnServer = true;
 
           final result = body['result'];
@@ -3792,21 +5235,21 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                 : int.tryParse(idRaw?.toString() ?? '');
             if (id != null && id > 0) {
               line.serverInvoiceId = id;
-              // If API spawned a different move, abandon the empty draft we made.
-              if (moveId != null &&
-                  id != moveId &&
+              final oldMoveId = moveId;
+              if (oldMoveId != null &&
+                  id != oldMoveId &&
                   _draftCreatedThisSession) {
                 try {
                   final loginVm = context.read<LoginViewmodel>();
                   await OdooRpcHelper.deleteCustomerInvoiceDraft(
                     odooSid,
-                    moveId,
+                    oldMoveId,
                     login: loginVm.loginEmail,
                     password: loginVm.loginPassword,
                   );
                 } catch (e) {
                   if (kDebugMode) {
-                    debugPrint('cleanup abandoned draft #$moveId: $e');
+                    debugPrint('cleanup abandoned draft #$oldMoveId: $e');
                   }
                 }
                 _draftCreatedThisSession = false;
@@ -3822,9 +5265,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
               line.odooLineId = lineId;
             }
             final name =
-            (meta['invoice_name'] ?? meta['invoice_number'] ?? '')
-                .toString()
-                .trim();
+                (meta['invoice_name'] ?? meta['invoice_number'] ?? '')
+                    .toString()
+                    .trim();
             if (name.isNotEmpty) {
               final match =
                   RegExp(r'(\d{3,5}/\d{4}-\d{2}|R\d+)').firstMatch(name);
@@ -3835,8 +5278,6 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
               }
             }
           }
-          // Odoo only: add_to_invoice often ignores Dis% — write onto the line.
-          // Laravel path already sent discount/tax in add_to_invoice params.
           if (AppConfig.odooRpcEnabled) {
             await _ensureOdooLineId(line, odooSid);
             if (line.odooLineId != null && line.odooLineId! > 0) {
@@ -3853,56 +5294,159 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
               );
             }
           }
-          continue;
+          return true;
         } catch (e) {
-          if (kDebugMode) debugPrint('commit line ${i + 1} QR path failed: $e');
-          // Fall through to stock_entry_id write.
+          if (kDebugMode) {
+            debugPrint('commit line ${i + 1} add_to_invoice failed: $e');
+          }
+          return false;
         }
       }
 
-      // Path B: write pharmacy line with stock_entry_id (manual pick).
-      if (stockRow == null) {
-        _toast(
-          'Line ${i + 1}: could not find stock for '
-              '${line.product ?? 'product'}. Pick from stock list or use QR scan.',
-        );
-        return false;
-      }
-      if (moveId == null || moveId <= 0) {
-        _toast(
-          'Line ${i + 1}: could not add ${line.product ?? 'product'} '
-          '(scan QR so Save can create the bill).',
-        );
-        return false;
+      Map<String, dynamic> baseAddParams({String? qr}) {
+        final currentMoveId = moveId;
+        final params = <String, dynamic>{
+          if (currentMoveId != null && currentMoveId > 0)
+            'invoice_id': currentMoveId,
+          'invoice_number': _invoiceNumber.trim(),
+          'quantity': qtyValue,
+          'tax_percent': taxPct,
+          'tax': taxPct,
+          'gst': taxPct,
+          'gst_percent': taxPct,
+        };
+        if (qr != null && qr.isNotEmpty) {
+          params['qr_data'] = qr;
+        }
+        final entryId = line.entryStockId ?? flutterStock?.entryStockId;
+        final displayId = line.stockDisplayId ??
+            flutterStock?.stockDisplayId ??
+            flutterStock?.stockId;
+        if (entryId != null && entryId > 0) {
+          params['entry_stock_id'] = entryId;
+          params['stock_entry_id'] = entryId;
+        }
+        if (displayId != null && displayId > 0) {
+          params['stock_id'] = displayId;
+        }
+        if (disc > 0) {
+          params['discount'] = disc;
+          params['dis2_percent'] = disc;
+          params['discount_percent'] = disc;
+        }
+        if (mrp > 0) {
+          params['mrp'] = mrp;
+          params['price_unit'] = mrp;
+        }
+        return params;
       }
 
-      final unit = InvoiceCalcHelper.parseNum(line.mrp);
-      final disc = InvoiceCalcHelper.parseNum(line.discount);
-      final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
-        InvoiceCalcHelper.parseNum(line.tax),
-      );
-      final ok = await OdooRpcHelper.addStockLineToCustomerInvoice(
-        odooSid,
-        invoiceId: moveId,
-        stockRow: stockRow,
-        quantity: qty,
-        priceUnit: unit > 0 ? unit : null,
-        discount: disc > 0 ? disc : null,
-        taxPercent: taxPct,
-      );
-      if (!ok) {
-        _toast(
-          'Line ${i + 1}: could not add ${line.product ?? 'product'} to bill.',
-        );
-        return false;
+      // Path A: Flutter add_to_invoice with a real barcode/UID (line_uid).
+      // Laravel rejects stock_id-only payloads with HTTP 500 "Item not found".
+      if (token != null && await tryAddToInvoice(baseAddParams(qr: token))) {
+        continue;
       }
 
-      line.serverCommitted = true;
-      line.serverCommittedQty = qty;
-      line.addedThisSession = true;
-      line.rpcAdjustedItemQty = true;
-      line.serverInvoiceId = moveId;
-      _invoiceCommittedOnServer = true;
+      // Path B: Odoo RPC stock-row write.
+      if (AppConfig.odooRpcEnabled && stockRow != null) {
+        final stockMoveId = moveId;
+        if (stockMoveId == null || stockMoveId <= 0) {
+          _toast(
+            'Line ${i + 1}: could not add ${line.product ?? 'product'} '
+            '(scan QR so Save can create the bill).',
+          );
+          return false;
+        }
+        final ok = await OdooRpcHelper.addStockLineToCustomerInvoice(
+          odooSid,
+          invoiceId: stockMoveId,
+          stockRow: stockRow,
+          quantity: qty,
+          priceUnit: mrp > 0 ? mrp : null,
+          discount: disc > 0 ? disc : null,
+          taxPercent: taxPct,
+        );
+        if (!ok) {
+          _toast(
+            'Line ${i + 1}: could not add ${line.product ?? 'product'} to bill.',
+          );
+          return false;
+        }
+        line.serverCommitted = true;
+        line.serverCommittedQty = qty;
+        line.addedThisSession = true;
+        line.rpcAdjustedItemQty = true;
+        line.serverInvoiceId = stockMoveId;
+        _markLineStockCommitted(line);
+        _invoiceCommittedOnServer = true;
+        continue;
+      }
+
+      // Path C: website form append by entry_stock_id (Laravel, no barcode).
+      final entryId = line.entryStockId ?? flutterStock?.entryStockId;
+      var invoiceIdForForm = moveId ?? _serverInvoiceId;
+      if (!AppConfig.odooRpcEnabled &&
+          entryId != null &&
+          entryId > 0) {
+        // New local bills have only an invoice number — create the draft on
+        // the website so we have an id for the edit-form line append.
+        if (invoiceIdForForm == null || invoiceIdForForm <= 0) {
+          final loginVm = context.read<LoginViewmodel>();
+          final draft =
+              await FlutterCustomerInvoiceWebApi.createEmptyInvoiceViaWebsite(
+            email: loginVm.loginEmail ?? '',
+            password: loginVm.loginPassword ?? '',
+            preferredInvoiceNumber: _invoiceNumber.trim(),
+            apiToken: AuthSessionStore.currentApiToken,
+          );
+          if (draft != null && draft.invoiceId > 0) {
+            invoiceIdForForm = draft.invoiceId;
+            moveId = draft.invoiceId;
+            _serverInvoiceId = draft.invoiceId;
+            _invoiceCommittedOnServer = true;
+            _draftCreatedThisSession = true;
+            final num = draft.invoiceNumber.trim();
+            if (num.isNotEmpty) _invoiceNumber = num;
+            if (kDebugMode) {
+              debugPrint(
+                'Path C: created website draft '
+                '#$invoiceIdForForm ${draft.invoiceNumber}',
+              );
+            }
+          }
+        }
+        if (invoiceIdForForm != null && invoiceIdForForm > 0) {
+          final loginVm = context.read<LoginViewmodel>();
+          final ok =
+              await FlutterCustomerInvoiceWebApi.addStockLineViaWebsiteForm(
+            invoiceId: invoiceIdForForm,
+            entryStockId: entryId,
+            quantity: qty,
+            email: loginVm.loginEmail ?? '',
+            password: loginVm.loginPassword ?? '',
+            mrp: mrp > 0 ? mrp : null,
+            taxPercent: taxPct,
+            sessionId: flutterSid,
+            apiToken: AuthSessionStore.currentApiToken,
+          );
+          if (ok) {
+            line.serverCommitted = true;
+            line.serverCommittedQty = qty;
+            line.addedThisSession = true;
+            line.rpcAdjustedItemQty = true;
+            line.serverInvoiceId = invoiceIdForForm;
+            _markLineStockCommitted(line);
+            _invoiceCommittedOnServer = true;
+            continue;
+          }
+        }
+      }
+
+      _toast(
+        'Line ${i + 1}: could not add ${line.product ?? 'product'} to the bill. '
+        'Try again, or scan the product QR / label.',
+      );
+      return false;
     }
 
     return true;
@@ -3978,6 +5522,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     final delta = newQty - prev;
 
     if (!AppConfig.odooRpcEnabled) {
+      final identityChanged = _lineStockIdentityChanged(line);
+      // Capture before Laravel restock+re-add rewrites committedEntryStockId.
+      final oldEntryBefore = line.committedEntryStockId;
       final ok = await _syncOneCommittedLineLaravel(
         line,
         newQty: newQty,
@@ -3990,11 +5537,39 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       // Rebuild may clear serverCommitted when newQty is 0; still update
       // local committed qty + sellable stock display from the delta.
       line.serverCommittedQty = line.serverCommitted ? newQty : 0;
-      _bumpLineAvailableStock(line, restored: -delta);
-      if (kDebugMode && delta.abs() > 0.0001) {
+      if (identityChanged) {
+        // Old row fully restocked; new row deducted at full newQty — recompute
+        // Available Stock from the new warehouse baseline.
+        if (oldEntryBefore != null &&
+            oldEntryBefore > 0 &&
+            prev > 0.0001) {
+          _patchStockCacheEntryQty(oldEntryBefore, deltaWarehouse: prev);
+        }
+        final newEntry = line.entryStockId;
+        if (newEntry != null && newEntry > 0 && newQty > 0.0001) {
+          _patchStockCacheEntryQty(newEntry, deltaWarehouse: -newQty);
+        }
+        // Baseline must switch to the NEW batch entry (not the old total).
+        _applyWarehouseBaseFromCache(line);
+        _recomputeLineAvailableStock(line);
+        final product = (line.product ?? '').trim();
+        if (product.isNotEmpty) {
+          unawaited(_refetchStockCacheForProduct(product).then((_) {
+            if (!mounted) return;
+            _applyWarehouseBaseFromCache(line);
+            _recomputeLineAvailableStock(line);
+            if (mounted) setState(() {});
+          }));
+        }
+      } else {
+        _bumpLineAvailableStock(line, restored: -delta);
+      }
+      if (kDebugMode &&
+          (delta.abs() > 0.0001 || identityChanged)) {
         debugPrint(
           'line qty synced product=${line.product} '
-          'prevCommitted=$prev → $newQty (stock via Laravel)',
+          'prevCommitted=$prev → $newQty '
+          '(stock via Laravel${identityChanged ? ', identity swap' : ''})',
         );
       }
       return true;
@@ -4043,6 +5618,42 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
   void _bumpLineAvailableStock(_BillLine line, {required double restored}) {
     if (restored.abs() < 0.0001) return;
+    final entry = line.entryStockId ?? line.committedEntryStockId;
+    if (entry != null && entry > 0) {
+      // Keep picker / stock list rows for this batch entry accurate.
+      _patchStockCacheEntryQty(entry, deltaWarehouse: restored);
+      // Keep sibling bill lines on the same batch entry in sync.
+      for (final other in _lines) {
+        if (identical(other, line)) continue;
+        final e = other.entryStockId ?? other.committedEntryStockId;
+        if (e != entry) continue;
+        if (other.warehouseStockBase != null) {
+          other.warehouseStockBase =
+              (other.warehouseStockBase! + restored).clamp(0, double.infinity);
+          _recomputeLineAvailableStock(other);
+        }
+      }
+      // Prefer absolute qty from this entry's cache row (batch-scoped).
+      _applyWarehouseBaseFromCache(line);
+      _recomputeLineAvailableStock(line);
+      // Background: replace product cache with server qty for this batch.
+      final product = (line.product ?? '').trim();
+      if (product.isNotEmpty) {
+        unawaited(_refetchStockCacheForProduct(product).then((_) {
+          if (!mounted) return;
+          _applyWarehouseBaseFromCache(line);
+          _recomputeLineAvailableStock(line);
+          for (final other in _lines) {
+            final e = other.entryStockId ?? other.committedEntryStockId;
+            if (e != entry) continue;
+            _applyWarehouseBaseFromCache(other);
+            _recomputeLineAvailableStock(other);
+          }
+          if (mounted) setState(() {});
+        }));
+      }
+      return;
+    }
     if (line.warehouseStockBase != null) {
       // Server changed warehouse; keep baseline aligned then recompute.
       line.warehouseStockBase =
@@ -4060,8 +5671,255 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         : next.toStringAsFixed(2);
   }
 
+  /// Drop cached stock rows for [product] so the next picker hits the server
+  /// after qty / remove.
+  void _invalidateStockCacheForProduct(String? product) {
+    final p = (product ?? '').trim().toLowerCase();
+    if (p.isEmpty) {
+      _stockSearchCache.clear();
+      return;
+    }
+    final keys = _stockSearchCache.keys
+        .where((k) => k.isEmpty || k == p || k.contains(p) || p.contains(k))
+        .toList(growable: false);
+    for (final k in keys) {
+      _stockSearchCache.remove(k);
+    }
+  }
+
+  /// Clear then reload stock search for [product] so batch Available Stock
+  /// matches the server after a qty change.
+  Future<void> _refetchStockCacheForProduct(String product) async {
+    final p = product.trim();
+    if (p.isEmpty) return;
+    _invalidateStockCacheForProduct(p);
+    try {
+      await _fetchStockSearch(p);
+    } catch (_) {}
+  }
+
+  /// Patch every cached stock row for [entryId] by [deltaWarehouse]
+  /// (+ when qty decreased / line removed, − when qty increased).
+  void _patchStockCacheEntryQty(int entryId, {required double deltaWarehouse}) {
+    if (entryId <= 0 || deltaWarehouse.abs() < 0.0001) return;
+    bool matches(StockItemModel s) =>
+        s.entryStockId == entryId ||
+        s.stockId == entryId ||
+        s.stockDisplayId == entryId;
+    for (final key in _stockSearchCache.keys.toList(growable: false)) {
+      final list = _stockSearchCache[key];
+      if (list == null || list.isEmpty) continue;
+      var touched = false;
+      final next = <StockItemModel>[];
+      for (final s in list) {
+        if (matches(s)) {
+          next.add(s.withStockDelta(deltaWarehouse));
+          touched = true;
+        } else {
+          next.add(s);
+        }
+      }
+      if (touched) _stockSearchCache[key] = next;
+    }
+  }
+
+  /// Set [line.warehouseStockBase] from the cached row for this entry/batch.
+  /// Stock-list qty is treated as remaining for that batch; baseline adds this
+  /// bill's reserved qty so Available Stock = remaining after recompute.
+  void _applyWarehouseBaseFromCache(_BillLine line) {
+    final product = (line.product ?? '').trim().toLowerCase();
+    if (product.isEmpty) return;
+    final rows = _stockSearchCache[product];
+    if (rows == null || rows.isEmpty) return;
+    final remaining = _warehouseQtyForLine(line, rows);
+    if (remaining == null || remaining < 0) return;
+    final reserved = _reservedQtyForStockIdentity(line);
+    line.warehouseStockBase = remaining + reserved;
+  }
+
+  void _markLineStockCommitted(_BillLine line) {
+    final qr = (line.addQrData ?? '').trim();
+    if (qr.isNotEmpty) line.committedQrData = qr;
+    final alt = (line.addQrDataAlt ?? '').trim();
+    if (alt.isNotEmpty) line.committedQrDataAlt = alt;
+    if (line.entryStockId != null && line.entryStockId! > 0) {
+      line.committedEntryStockId = line.entryStockId;
+    }
+  }
+
+  /// True when UI stock row differs from what the server last deducted.
+  bool _lineStockIdentityChanged(_BillLine line) {
+    final committedQr = (line.committedQrData ?? '').trim().toLowerCase();
+    final currentQr =
+        (line.addQrData ?? line.addQrDataAlt ?? '').trim().toLowerCase();
+    if (committedQr.isNotEmpty &&
+        currentQr.isNotEmpty &&
+        committedQr != currentQr) {
+      return true;
+    }
+    final ce = line.committedEntryStockId;
+    final e = line.entryStockId;
+    if (ce != null && ce > 0 && e != null && e > 0 && ce != e) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<bool> _addToInvoiceLaravel({
+    required String flutterSid,
+    required _BillLine line,
+    required double quantity,
+    int? moveId,
+  }) async {
+    final qr = (line.addQrData ?? line.addQrDataAlt ?? '').trim();
+    if (qr.isEmpty || quantity <= 0.0001) return false;
+    final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
+      InvoiceCalcHelper.parseNum(line.tax),
+    );
+    final qtyValue =
+        quantity == quantity.roundToDouble() ? quantity.toInt() : quantity;
+    final params = <String, dynamic>{
+      'invoice_number': _invoiceNumber.trim(),
+      'qr_data': qr,
+      'quantity': qtyValue,
+      if (moveId != null && moveId > 0) 'invoice_id': moveId,
+      'tax_percent': taxPct,
+      'tax': taxPct,
+      'gst': taxPct,
+      'gst_percent': taxPct,
+    };
+    if (kDebugMode) {
+      debugPrint('syncOneCommittedLineLaravel add_to_invoice: $params');
+    }
+    final response = await WebApiImpl().addMedicineQty(
+      userDetails: {
+        'jsonrpc': '2.0',
+        'method': 'call',
+        'params': params,
+        'id': 1,
+        ...params,
+      },
+      sessionId: flutterSid,
+    );
+    final body = response.body;
+    if (kDebugMode) {
+      debugPrint(
+        'syncOneCommittedLineLaravel add response: '
+        '${body.length > 240 ? '${body.substring(0, 240)}…' : body}',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      return false;
+    }
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        final status = '${decoded['status'] ?? ''}'.toLowerCase();
+        if (status == 'error' || status == 'fail' || status == 'failed') {
+          return false;
+        }
+        final lineIdRaw = decoded['line_id'] ?? decoded['id'];
+        final lineId = lineIdRaw is int
+            ? lineIdRaw
+            : int.tryParse('$lineIdRaw');
+        if (lineId != null && lineId > 0) line.odooLineId = lineId;
+        final invRaw = decoded['invoice_id'];
+        final invId = invRaw is int ? invRaw : int.tryParse('$invRaw');
+        if (invId != null && invId > 0) {
+          line.serverInvoiceId = invId;
+          _serverInvoiceId = invId;
+        }
+        final barcode = '${decoded['product_barcode'] ?? ''}'.trim();
+        if (_isUsableQrToken(barcode)) {
+          line.addQrData = barcode;
+        }
+      }
+    } catch (_) {
+      return false;
+    }
+    _markLineStockCommitted(line);
+    return true;
+  }
+
+  /// Restock the previously committed stock row (qty → 0 on website form).
+  Future<bool> _restockCommittedLaravelLine({
+    required _BillLine line,
+    required String flutterSid,
+    required int moveId,
+  }) async {
+    final prevQty = line.serverCommittedQty;
+    if (prevQty <= 0.0001) return true;
+    if (!mounted) return false;
+
+    final login = context.read<LoginViewmodel>();
+    var email = (login.loginEmail ?? '').trim();
+    var pass = login.loginPassword ?? '';
+    if (email.isEmpty || pass.isEmpty) {
+      final saved = await AuthSessionStore.load();
+      email = (saved?.email ?? '').trim();
+      pass = saved?.password ?? '';
+    }
+    if (email.isEmpty || pass.isEmpty) return false;
+
+    // Resolve against the FROZEN committed identity (not the new UI stock).
+    final savedQr = line.addQrData;
+    final savedAlt = line.addQrDataAlt;
+    final savedEntry = line.entryStockId;
+    final savedLineId = line.odooLineId;
+    line.addQrData = line.committedQrData ?? savedQr;
+    line.addQrDataAlt = line.committedQrDataAlt ?? savedAlt;
+    line.entryStockId = line.committedEntryStockId ?? savedEntry;
+
+    final lineId = line.odooLineId ??
+        await _resolveLineIdFromCustomerInvoice(
+          sessionId: flutterSid,
+          invoiceId: moveId,
+          line: line,
+        );
+    final entryId = line.committedEntryStockId ?? line.entryStockId;
+
+    // Restore UI identity for the new stock after restock attempt.
+    line.addQrData = savedQr;
+    line.addQrDataAlt = savedAlt;
+    line.entryStockId = savedEntry;
+    line.odooLineId = savedLineId;
+
+    if (lineId == null || lineId <= 0) {
+      if (kDebugMode) {
+        debugPrint(
+          'restockCommitted: no line id for ${line.product} '
+          'committedQr=${line.committedQrData} entry=$entryId',
+        );
+      }
+      return false;
+    }
+
+    final wrote = await FlutterCustomerInvoiceWebApi.updateInvoiceLineQuantity(
+      invoiceId: moveId,
+      lineId: lineId,
+      quantity: 0,
+      email: email,
+      password: pass,
+      entryStockId: entryId,
+      sessionId: flutterSid,
+      apiToken: AuthSessionStore.currentApiToken,
+    );
+    if (kDebugMode) {
+      debugPrint(
+        'restockCommitted: ${line.product} lineId=$lineId '
+        'entry=$entryId prevQty=$prevQty ok=$wrote',
+      );
+    }
+    if (wrote) {
+      line.serverCommittedQty = 0;
+      line.odooLineId = null;
+    }
+    return wrote;
+  }
+
   /// Laravel-only qty sync: increase via `add_to_invoice`, decrease/set via
   /// website invoice update (same stock rules as the pharmacy site).
+  /// Medicine/stock field edits → restock old row, then add_to_invoice new QR.
   Future<bool> _syncOneCommittedLineLaravel(
     _BillLine line, {
     required double newQty,
@@ -4074,14 +5932,66 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     final flutterSid = login.sessionId ?? '';
     if (flutterSid.isEmpty) return false;
 
-    // Qty unchanged — nothing to push for stock (Dis%/price ignored here).
+    final moveId =
+        line.serverInvoiceId ?? _serverInvoiceId ?? widget.editInvoice?.id;
+    final identityChanged = _lineStockIdentityChanged(line);
+
+    // Stock row changed (batch / product / QR pick): restock old, re-add new
+    // — same path as scanning a different QR onto the bill.
+    if (identityChanged) {
+      if (moveId == null || moveId <= 0) return false;
+      final oldEntry = line.committedEntryStockId;
+      final newEntry = line.entryStockId;
+      if (kDebugMode) {
+        debugPrint(
+          'syncOneCommittedLineLaravel: identity change ${line.product} '
+          'committedQr=${line.committedQrData} → ${(line.addQrData ?? '').trim()} '
+          'committedEntry=$oldEntry → $newEntry '
+          'prev=$prevQty new=$newQty',
+        );
+      }
+      if (prevQty > 0.0001) {
+        final restored = await _restockCommittedLaravelLine(
+          line: line,
+          flutterSid: flutterSid,
+          moveId: moveId,
+        );
+        if (!restored) return false;
+      }
+      if (oldEntry != null &&
+          oldEntry > 0 &&
+          (newEntry == null || newEntry != oldEntry)) {
+        _forceZeroEntryStockIds.add(oldEntry);
+      }
+      if (newQty <= 0.0001) {
+        _markLineStockCommitted(line);
+        return true;
+      }
+      final added = await _addToInvoiceLaravel(
+        flutterSid: flutterSid,
+        line: line,
+        quantity: newQty,
+        moveId: moveId,
+      );
+      if (added) {
+        FlutterCustomerInvoiceWebApi.invalidateInvoiceEditFormCache(
+          invoiceId: moveId,
+        );
+      }
+      return added;
+    }
+
+    // Qty unchanged — Dis%/price ride on header overlays.
     if (delta.abs() < 0.0001) return true;
 
-    final moveId = line.serverInvoiceId ?? _serverInvoiceId ?? widget.editInvoice?.id;
-
-    // Increase: add_to_invoice deducts the delta (same as another QR add).
+    // Increase: always use the committed QR so we bump the same line (never
+    // a fuzzy-rematched sibling that creates a duplicate row).
     if (delta > 0.0001) {
-      final qr = (line.addQrData ?? line.addQrDataAlt ?? '').trim();
+      final qr = (line.committedQrData ??
+              line.addQrData ??
+              line.addQrDataAlt ??
+              '')
+          .trim();
       if (qr.isEmpty) {
         if (kDebugMode) {
           debugPrint(
@@ -4091,60 +6001,24 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         }
         return false;
       }
-      final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
-        InvoiceCalcHelper.parseNum(line.tax),
+      line.addQrData = qr;
+      if ((line.committedQrDataAlt ?? '').trim().isNotEmpty) {
+        line.addQrDataAlt = line.committedQrDataAlt;
+      }
+      if (line.committedEntryStockId != null &&
+          line.committedEntryStockId! > 0) {
+        line.entryStockId = line.committedEntryStockId;
+      }
+      final ok = await _addToInvoiceLaravel(
+        flutterSid: flutterSid,
+        line: line,
+        quantity: delta,
+        moveId: moveId,
       );
-      final qtyValue =
-          delta == delta.roundToDouble() ? delta.toInt() : delta;
-      final params = <String, dynamic>{
-        'invoice_number': _invoiceNumber.trim(),
-        'qr_data': qr,
-        'quantity': qtyValue,
-        if (moveId != null && moveId > 0) 'invoice_id': moveId,
-        'tax_percent': taxPct,
-        'tax': taxPct,
-        'gst': taxPct,
-        'gst_percent': taxPct,
-      };
-      if (kDebugMode) {
-        debugPrint('syncOneCommittedLineLaravel add delta params: $params');
-      }
-      final response = await WebApiImpl().addMedicineQty(
-        userDetails: {
-          'jsonrpc': '2.0',
-          'method': 'call',
-          'params': params,
-          'id': 1,
-          ...params,
-        },
-        sessionId: flutterSid,
-      );
-      final body = response.body;
-      if (kDebugMode) {
-        debugPrint(
-          'syncOneCommittedLineLaravel add delta response: '
-          '${body.length > 240 ? '${body.substring(0, 240)}…' : body}',
-        );
-      }
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        return false;
-      }
-      try {
-        final decoded = jsonDecode(body);
-        if (decoded is Map) {
-          final status = '${decoded['status'] ?? ''}'.toLowerCase();
-          if (status == 'error' || status == 'fail' || status == 'failed') {
-            return false;
-          }
-        }
-      } catch (_) {
-        return false;
-      }
-      return true;
+      return ok;
     }
 
-    // Decrease: prefer website line qty write when it restores stock; otherwise
-    // hard-discard + rebuild (never cancel — cancel burns invoice numbers).
+    // Decrease: website header form PUT with lineOverlays[entry → qty].
     if (moveId == null || moveId <= 0) {
       if (kDebugMode) {
         debugPrint(
@@ -4155,110 +6029,71 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       return false;
     }
 
-    var email = (login.loginEmail ?? '').trim();
-    var pass = login.loginPassword ?? '';
-    if (email.isEmpty || pass.isEmpty) {
-      final saved = await AuthSessionStore.load();
-      email = (saved?.email ?? '').trim();
-      pass = saved?.password ?? '';
+    // Prefer committed entry for overlay (matches the row still on the bill).
+    if (line.committedEntryStockId != null &&
+        line.committedEntryStockId! > 0) {
+      line.entryStockId = line.committedEntryStockId;
     }
-    if (email.isEmpty || pass.isEmpty) {
+    if (line.entryStockId == null || line.entryStockId! <= 0) {
+      await _resolveLineIdFromCustomerInvoice(
+        sessionId: flutterSid,
+        invoiceId: moveId,
+        line: line,
+      );
+    }
+    final entryId = line.committedEntryStockId ?? line.entryStockId;
+    if (entryId == null || entryId <= 0) {
       if (kDebugMode) {
         debugPrint(
-          'syncOneCommittedLineLaravel: missing login for qty reduce',
+          'syncOneCommittedLineLaravel: no entry_stock_id to reduce '
+          '${line.product} — cannot overlay qty',
         );
       }
       return false;
     }
 
-    final needRestore = -delta;
-    // Refresh live line id + entry_stock_id + qr (website form rewrites
-    // line ids; qty writes must key off entry_stock_id like the site).
-    final lineId = await _resolveLineIdFromCustomerInvoice(
-          sessionId: flutterSid,
-          invoiceId: moveId,
-          line: line,
-        ) ??
-        line.odooLineId;
-    final qr = (line.addQrData ?? line.addQrDataAlt ?? '').trim();
-    final stockBefore = qr.isEmpty
-        ? null
-        : await _fetchQrAvailableStock(sessionId: flutterSid, qrData: qr);
-
-    if (kDebugMode) {
-      debugPrint(
-        'syncOneCommittedLineLaravel: decrease ${line.product} '
-        'prev=$prevQty → $newQty needStock=+$needRestore '
-        'stockBefore=$stockBefore lineId=$lineId '
-        'entry=${line.entryStockId} '
-        'qr=${qr.isEmpty ? '(none)' : qr}',
-      );
-    }
-
-    if (lineId != null && lineId > 0) {
+    if (newQty <= 0.0001) {
+      var email = (login.loginEmail ?? '').trim();
+      var pass = login.loginPassword ?? '';
+      if (email.isEmpty || pass.isEmpty) {
+        final saved = await AuthSessionStore.load();
+        email = (saved?.email ?? '').trim();
+        pass = saved?.password ?? '';
+      }
+      if (email.isEmpty || pass.isEmpty) return false;
+      final lineId = line.odooLineId ??
+          await _resolveLineIdFromCustomerInvoice(
+            sessionId: flutterSid,
+            invoiceId: moveId,
+            line: line,
+          );
+      if (lineId == null || lineId <= 0) return false;
       final wrote = await FlutterCustomerInvoiceWebApi.updateInvoiceLineQuantity(
         invoiceId: moveId,
         lineId: lineId,
-        quantity: newQty,
+        quantity: 0,
         email: email,
         password: pass,
-        entryStockId: line.entryStockId,
+        entryStockId: entryId,
         sessionId: flutterSid,
         apiToken: AuthSessionStore.currentApiToken,
       );
-      if (wrote) {
-        if (stockBefore == null || qr.isEmpty) {
-          line.odooLineId = lineId;
-          return true;
-        }
-        final stockAfter = await _fetchQrAvailableStock(
-          sessionId: flutterSid,
-          qrData: qr,
+      if (kDebugMode) {
+        debugPrint(
+          'syncOneCommittedLineLaravel: zero ${line.product} '
+          'lineId=$lineId entry=$entryId ok=$wrote',
         );
-        if (stockAfter != null &&
-            stockAfter + 0.0001 >= stockBefore + needRestore) {
-          if (kDebugMode) {
-            debugPrint(
-              'syncOneCommittedLineLaravel: website qty ok '
-              'stock $stockBefore → $stockAfter',
-            );
-          }
-          line.odooLineId = lineId;
-          return true;
-        }
-        if (kDebugMode) {
-          debugPrint(
-            'syncOneCommittedLineLaravel: website qty wrote but stock '
-            'not restored (before=$stockBefore after=$stockAfter) '
-            '— falling back to discard+rebuild',
-          );
-        }
       }
+      return wrote;
     }
 
-    final rebuilt = await _rebuildLaravelInvoiceAtCurrentQtys(
-      flutterSid: flutterSid,
-      email: email,
-      password: pass,
-      moveId: moveId,
-    );
-    if (!rebuilt) return false;
-
-    if (stockBefore != null && qr.isNotEmpty) {
-      final stockAfter = await _fetchQrAvailableStock(
-        sessionId: flutterSid,
-        qrData: qr,
+    if (kDebugMode) {
+      debugPrint(
+        'syncOneCommittedLineLaravel: defer decrease ${line.product} '
+        'prev=$prevQty → $newQty entry=$entryId '
+        'qr=${(line.committedQrData ?? line.addQrData ?? '').trim()} '
+        '→ header overlay',
       );
-      if (stockAfter != null &&
-          stockAfter + 0.0001 < stockBefore + needRestore) {
-        if (kDebugMode) {
-          debugPrint(
-            'syncOneCommittedLineLaravel: rebuild ok but stock short '
-            'before=$stockBefore after=$stockAfter need=+$needRestore',
-          );
-        }
-        return false;
-      }
     }
     return true;
   }
@@ -4379,6 +6214,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         l.serverCommitted = true;
         l.serverCommittedQty = q;
         l.addedThisSession = true;
+        _markLineStockCommitted(l);
       } catch (e) {
         if (kDebugMode) debugPrint('rebuildLaravelInvoice parse: $e');
         return false;
@@ -4443,8 +6279,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     return null;
   }
 
-  // Kept for Laravel line-id lookup if a dedicated qty API appears.
-  // ignore: unused_element
+  // Laravel line-id / entry_stock_id lookup from get_customer_invoice.
   Future<int?> _resolveLineIdFromCustomerInvoice({
     required int invoiceId,
     required String sessionId,
@@ -4471,12 +6306,17 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       if (lines is! List) return null;
       final product = (line.product ?? '').trim().toLowerCase();
       final batch = (line.batch ?? '').trim().toLowerCase();
-      final uid = (line.addQrData ?? line.addQrDataAlt ?? '').trim().toLowerCase();
+      final uid =
+          (line.addQrData ?? line.addQrDataAlt ?? '').trim().toLowerCase();
+      final knownEntry = line.entryStockId;
+      final knownLineId = line.odooLineId;
       int? fallback;
       String? fallbackUid;
       int? fallbackEntry;
-      void applyMeta(Map raw, String lineUidRaw) {
-        if ((line.addQrData ?? '').trim().isEmpty && lineUidRaw.isNotEmpty) {
+
+      void applyMeta(Map raw, String lineUidRaw, {bool forceUid = false}) {
+        if (lineUidRaw.isNotEmpty &&
+            (forceUid || (line.addQrData ?? '').trim().isEmpty)) {
           line.addQrData = lineUidRaw;
         }
         final entryRaw = raw['entry_stock_id'] ??
@@ -4485,12 +6325,16 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         final entryId = entryRaw is int
             ? entryRaw
             : int.tryParse('$entryRaw');
-        if (entryId != null && entryId > 0) {
+        // Never replace a known-good entry with another sibling row.
+        if (entryId != null &&
+            entryId > 0 &&
+            (line.entryStockId == null || line.entryStockId! <= 0)) {
           line.entryStockId = entryId;
         }
         line.odooLineId = raw['id'] is int
             ? raw['id'] as int
-            : int.tryParse('${raw['id'] ?? raw['line_id']}') ?? line.odooLineId;
+            : int.tryParse('${raw['id'] ?? raw['line_id']}') ??
+                line.odooLineId;
       }
 
       for (final raw in lines) {
@@ -4513,20 +6357,49 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         if (fallbackUid == null && lineUidRaw.isNotEmpty) {
           fallbackUid = lineUidRaw;
         }
-        if (uid.isNotEmpty && lineUid == uid) {
-          applyMeta(Map<String, dynamic>.from(raw), lineUidRaw);
+        // Prefer exact line id / entry / uid — never fuzzy product first.
+        if (knownLineId != null &&
+            knownLineId > 0 &&
+            parsed == knownLineId) {
+          applyMeta(Map<String, dynamic>.from(raw), lineUidRaw, forceUid: true);
           return parsed;
         }
-        final name = '${raw['product_name'] ?? raw['name'] ?? ''}'
-            .trim()
-            .toLowerCase();
-        final b = '${raw['batch'] ?? raw['batch_no'] ?? ''}'
-            .trim()
-            .toLowerCase();
-        if (product.isNotEmpty && name == product) {
-          if (batch.isEmpty || b.isEmpty || b == batch) {
-            applyMeta(Map<String, dynamic>.from(raw), lineUidRaw);
-            return parsed;
+        if (knownEntry != null &&
+            knownEntry > 0 &&
+            entryId == knownEntry) {
+          applyMeta(Map<String, dynamic>.from(raw), lineUidRaw, forceUid: true);
+          return parsed;
+        }
+        if (uid.isNotEmpty && lineUid == uid) {
+          applyMeta(Map<String, dynamic>.from(raw), lineUidRaw, forceUid: true);
+          return parsed;
+        }
+      }
+      // Product/batch fallback only when we still lack entry identity.
+      if (knownEntry == null || knownEntry <= 0) {
+        for (final raw in lines) {
+          if (raw is! Map) continue;
+          final id = raw['id'] ?? raw['line_id'];
+          final parsed = id is int ? id : int.tryParse('$id');
+          if (parsed == null || parsed <= 0) continue;
+          final lineUidRaw =
+              '${raw['line_uid'] ?? raw['uid'] ?? raw['product_barcode'] ?? ''}'
+                  .trim();
+          final name = '${raw['product_name'] ?? raw['name'] ?? ''}'
+              .trim()
+              .toLowerCase();
+          final b = '${raw['batch'] ?? raw['batch_no'] ?? ''}'
+              .trim()
+              .toLowerCase();
+          if (product.isNotEmpty && name == product) {
+            if (batch.isEmpty || b.isEmpty || b == batch) {
+              applyMeta(
+                Map<String, dynamic>.from(raw),
+                lineUidRaw,
+                forceUid: true,
+              );
+              return parsed;
+            }
           }
         }
       }
@@ -4540,7 +6413,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           (line.entryStockId == null || line.entryStockId! <= 0)) {
         line.entryStockId = fallbackEntry;
       }
-      return fallback;
+      return knownLineId ?? fallback;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('_resolveLineIdFromCustomerInvoice: $e');
@@ -4559,7 +6432,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         _lines.any((l) {
           if (!l.serverCommitted || !l.hasRequiredLineFields) return false;
           final qty = InvoiceCalcHelper.parseNum(l.qty);
-          return (qty - l.serverCommittedQty).abs() > 0.0001;
+          return (qty - l.serverCommittedQty).abs() > 0.0001 ||
+              _lineStockIdentityChanged(l);
         });
     if (!needsQtySync) return true;
 
@@ -4574,7 +6448,31 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     }
 
     // Zero lines removed locally since last Save.
+    // If another UI line still uses the same entry_stock_id, do NOT zero by
+    // entry (that wipes the sibling too); header overlays write the remaining
+    // absolute qty and collapse duplicate form rows.
     for (final line in List<_BillLine>.from(_deferredServerRemovals)) {
+      final entryId = line.committedEntryStockId ?? line.entryStockId;
+      final remainingForEntry = entryId == null || entryId <= 0
+          ? 0.0
+          : _lines.fold<double>(0, (sum, l) {
+              if (!l.serverCommitted) return sum;
+              final e = l.committedEntryStockId ?? l.entryStockId;
+              if (e != entryId) return sum;
+              return sum + InvoiceCalcHelper.parseNum(l.qty);
+            });
+      if (remainingForEntry > 0.0001) {
+        if (kDebugMode) {
+          debugPrint(
+            'syncCommitted: skip zero ${line.product} entry=$entryId '
+            '— sibling remains qty=$remainingForEntry (header overlay)',
+          );
+        }
+        continue;
+      }
+      if (entryId != null && entryId > 0) {
+        _forceZeroEntryStockIds.add(entryId);
+      }
       line.qty = '0';
       final ok = await _syncOneCommittedLine(line, session);
       if (!ok) {
@@ -4594,6 +6492,13 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
     if (committed.isEmpty) return true;
 
     for (final line in committed) {
+      final qty = InvoiceCalcHelper.parseNum(line.qty);
+      // Skip unchanged lines — Dis%/MRP ride on header overlays.
+      // Stock identity edits always sync (restock old → add new QR).
+      if ((qty - line.serverCommittedQty).abs() < 0.0001 &&
+          !_lineStockIdentityChanged(line)) {
+        continue;
+      }
       final ok = await _syncOneCommittedLine(line, session);
       if (!ok) {
         _toast(
@@ -4607,7 +6512,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
 
   Future<bool> _syncHeaderToOdoo(LoginViewmodel login) async {
     var moveId = _serverInvoiceId ?? widget.editInvoice?.id;
-    if (moveId == null && _invoiceNumber.trim().isNotEmpty) {
+    if (moveId == null &&
+        _invoiceNumber.trim().isNotEmpty &&
+        AppConfig.odooRpcEnabled) {
       try {
         final email = (login.loginEmail ?? '').trim();
         final pass = login.loginPassword ?? '';
@@ -4640,7 +6547,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         pass = saved?.password ?? '';
       }
       var sid = login.sessionId ?? '';
-      if (email.isNotEmpty && pass.isNotEmpty) {
+      if (AppConfig.odooRpcEnabled &&
+          email.isNotEmpty &&
+          pass.isNotEmpty) {
         final webSid = await OdooRpcHelper.cachedWebSessionId(
           db: LoginViewmodel.dbName,
           login: email,
@@ -4660,6 +6569,64 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       if (!AppConfig.odooRpcEnabled) {
         if (email.isEmpty || pass.isEmpty) return false;
         final responsibleName = (_responsible?.name ?? '').trim();
+        final doctorName = (_doctor?.name ?? '').trim();
+        final rate = double.tryParse(_discountRateCtrl.text.trim());
+        final expenseRaw = _expenseCtrl.text.trim();
+        final expenseAmt = expenseRaw.isEmpty
+            ? null
+            : () {
+                final n = InvoiceCalcHelper.parseNum(expenseRaw);
+                return n == 0 && expenseRaw != '0' && expenseRaw != '0.0'
+                    ? null
+                    : n;
+              }();
+        // Overlay edited line fields onto the same form PUT so Dis%/tax/MRP/qty
+        // survive (header save previously rewrote lines from stale HTML).
+        // Collapse by entry_stock_id — duplicate UI/server rows sharing one
+        // stock entry must become a single absolute qty (extras → 0 on form).
+        // Never overlay onto a force-zero'd (restocked) entry — that would
+        // revive the old batch after an identity swap.
+        final byEntry = <int, Map<String, dynamic>>{};
+        for (final line in _lines) {
+          if (!line.serverCommitted) continue;
+          // After identity restock+re-add, entry_stock_id is the new row.
+          final entryId = line.entryStockId ?? line.committedEntryStockId;
+          if (entryId == null || entryId <= 0) continue;
+          if (_forceZeroEntryStockIds.contains(entryId)) continue;
+          final qty = InvoiceCalcHelper.parseNum(line.qty);
+          if (qty <= 0) continue;
+          final existing = byEntry[entryId];
+          if (existing == null) {
+            byEntry[entryId] = {
+              'entry_stock_id': entryId,
+              'qty': qty,
+              'discount': InvoiceCalcHelper.parseNum(line.discount),
+              'tax': InvoiceCalcHelper.normalizeCustomerTaxPercent(
+                InvoiceCalcHelper.parseNum(line.tax),
+              ),
+              'mrp': InvoiceCalcHelper.parseNum(line.mrp),
+              if ((line.batch ?? '').trim().isNotEmpty)
+                'batch': line.batch!.trim(),
+              if (line.hsn.trim().isNotEmpty) 'hsn': line.hsn.trim(),
+              if (line.rack.trim().isNotEmpty) 'rack': line.rack.trim(),
+            };
+          } else {
+            final prev = existing['qty'];
+            final prevN = prev is num ? prev.toDouble() : 0.0;
+            existing['qty'] = prevN + qty;
+          }
+        }
+        // Fully removed stock rows: explicit qty 0 so header PUT cannot
+        // revive a line that was zeroed earlier in this Save.
+        for (final entryId in _forceZeroEntryStockIds) {
+          if (entryId <= 0) continue;
+          byEntry.putIfAbsent(entryId, () => {
+                'entry_stock_id': entryId,
+                'qty': 0,
+              });
+        }
+        _forceZeroEntryStockIds.clear();
+        final overlays = byEntry.values.toList(growable: false);
         final ok = await FlutterCustomerInvoiceWebApi.updateInvoiceHeader(
           invoiceId: moveId,
           email: email,
@@ -4674,6 +6641,19 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           address: _addressCtrl.text.trim(),
           phone: _phoneCtrl.text.trim(),
           paymentMode: _paymentMode,
+          doctor: doctorName.isEmpty ? null : doctorName,
+          doctorId: _doctor?.id,
+          gstType: _gstType,
+          discountCategoryId: _discountCategory?.id,
+          discountCategoryName: _discountCategory?.name,
+          clearDiscountCategory: _discountCategory == null,
+          discountType: _discountType,
+          discountRate: rate,
+          expense: _expenseTextCtrl.text.trim(),
+          expenseAmt: expenseAmt,
+          remarks: _remarksCtrl.text.trim(),
+          verifiedBy: _verifiedByCtrl.text.trim(),
+          lineOverlays: overlays.isEmpty ? null : overlays,
           sessionId: sid,
           apiToken: AuthSessionStore.currentApiToken,
         );
@@ -4681,7 +6661,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           debugPrint(
             'syncHeader Laravel #$moveId ok=$ok '
             'customer=${clearCustomer ? '(walk-in)' : customerName} '
-            'billedBy=$billed responsible=$responsibleName',
+            'billedBy=$billed responsible=$responsibleName '
+            'doctor=$doctorName gst=$_gstType '
+            'discCat=${_discountCategory?.name ?? '(none)'} '
+            'lineOverlays=${overlays.length}',
           );
         }
         return ok;
@@ -4778,14 +6761,13 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       }
     }
 
-    // Block double-taps before any await (credit warning / server calls).
+    // Block double-taps before any await (credit check / server calls).
     setState(() => _saving = true);
     FocusScope.of(context).unfocus();
 
-    // Warning only — never blocks create / save.
-    await _warnIfCreditLimitExceeded();
-    if (!mounted) {
-      _saving = false;
+    final creditOk = await _warnIfCreditLimitExceeded();
+    if (!creditOk || !mounted) {
+      if (mounted) setState(() => _saving = false);
       return;
     }
     SystemChannels.textInput.invokeMethod('TextInput.hide');
@@ -4836,12 +6818,75 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
         }
       }
 
+      // Fast Save (Laravel): warm website cookies while lines commit so the
+      // header PUT does not pay login latency after add_to_invoice.
+      final warmCookies = !AppConfig.odooRpcEnabled
+          ? () async {
+              var email = (login.loginEmail ?? '').trim();
+              var pass = login.loginPassword ?? '';
+              if (email.isEmpty || pass.isEmpty) {
+                final saved = await AuthSessionStore.load();
+                email = (saved?.email ?? '').trim();
+                pass = saved?.password ?? '';
+              }
+              if (email.isEmpty || pass.isEmpty) return;
+              await FlutterCustomerInvoiceWebApi.warmWebsiteSession(
+                email: email,
+                password: pass,
+                apiToken: AuthSessionStore.currentApiToken,
+              );
+            }()
+          : null;
+
       // Manually / QR-scanned products go through add_to_invoice on Save.
       final linesOk = await _commitPendingLines(login);
       if (!linesOk) return;
 
+      // Warm cookies while qty sync runs. Do NOT prefetch edit HTML here —
+      // overlapping with restock/re-add caches a pre-mutation form that the
+      // header PUT then re-submits (old batch / entry / qty comes back).
+      final warmOnly = !AppConfig.odooRpcEnabled ? warmCookies : null;
+
       final syncedLines = await _syncCommittedLines(login);
       if (!syncedLines) return;
+
+      if (warmOnly != null) {
+        try {
+          await warmOnly;
+        } catch (e) {
+          if (kDebugMode) debugPrint('warm website session: $e');
+        }
+      }
+
+      // Prefetch AFTER line mutations so the form matches the new stock row.
+      final moveIdForHeader =
+          _serverInvoiceId ?? widget.editInvoice?.id;
+      if (!AppConfig.odooRpcEnabled &&
+          moveIdForHeader != null &&
+          moveIdForHeader > 0) {
+        try {
+          FlutterCustomerInvoiceWebApi.invalidateInvoiceEditFormCache(
+            invoiceId: moveIdForHeader,
+          );
+          var email = (login.loginEmail ?? '').trim();
+          var pass = login.loginPassword ?? '';
+          if (email.isEmpty || pass.isEmpty) {
+            final saved = await AuthSessionStore.load();
+            email = (saved?.email ?? '').trim();
+            pass = saved?.password ?? '';
+          }
+          if (email.isNotEmpty && pass.isNotEmpty) {
+            await FlutterCustomerInvoiceWebApi.prefetchInvoiceEditForm(
+              invoiceId: moveIdForHeader,
+              email: email,
+              password: pass,
+              apiToken: AuthSessionStore.currentApiToken,
+            );
+          }
+        } catch (e) {
+          if (kDebugMode) debugPrint('prep header after lines: $e');
+        }
+      }
 
       // Always write header after lines so customer/billed_by stick on the
       // move id returned by add_to_invoice.
@@ -4903,6 +6948,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       final shown = _invoiceNumber.trim().isEmpty
           ? 'draft'
           : _invoiceNumber.trim();
+      // Next stock picker / stock list must refetch batch qty after Save.
+      _stockSearchCache.clear();
       _publishSavedInvoiceLocally();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Bill $shown saved')),
@@ -5052,6 +7099,19 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
               double.tryParse((line.availableStock ?? '').trim()) ?? 0;
           _editingAvailBase = avail + startQty;
         }
+        // Edit opened before hydrate finished — refresh Available Stock now.
+        if (line.fromStock &&
+            ((line.availableStock ?? '').trim().isEmpty ||
+                line.warehouseStockBase == null)) {
+          unawaited(_refreshAvailableStockForLine(line).then((_) {
+            if (!mounted || _editingLineIndex != index) return;
+            setState(() {
+              _editingAvailBase =
+                  line.warehouseStockBase ?? _editingAvailBase;
+              _recomputeLineAvailableStock(line);
+            });
+          }));
+        }
       } else {
         _editingLineStartQty = null;
         _editingAvailBase = null;
@@ -5172,6 +7232,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       if (l.serverCommitted) {
         final q = InvoiceCalcHelper.parseNum(l.qty);
         if ((q - l.serverCommittedQty).abs() > 0.0001) return true;
+        if (_lineStockIdentityChanged(l)) return true;
       }
     }
     return false;
@@ -5184,14 +7245,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
       builder: (ctx) => AlertDialog(
         backgroundColor: sectionBg,
         title: Text(
-          editingExisting ? 'Discard local changes?' : 'Leave without saving?',
+          editingExisting ? 'Leave without saving changes?' : 'Leave without saving?',
           style: const TextStyle(color: sectionText, fontWeight: FontWeight.w700),
         ),
         content: Text(
           editingExisting
-              ? 'Changes on this phone will be discarded. The server bill stays as it was.'
-              : 'This bill will not be saved. Nothing is written to the server, and the bill number can be used again.',
-          style: const TextStyle(color: sectionText),
+              ? 'Your unsaved changes on this phone will be lost. The bill on the server will stay as it is.'
+              : 'This bill has not been saved yet. If you leave now, your entries will be lost and you can use this bill number again later.',
+          style: const TextStyle(color: sectionText, height: 1.35),
         ),
         actions: [
           TextButton(
@@ -5201,7 +7262,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text(
-              'Discard',
+              'Leave',
               style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w700),
             ),
           ),
@@ -5343,35 +7404,110 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                       value: _customer?.name,
                       hint: 'Select or create customer',
                       onTap: () async {
+                        // Open immediately — website search runs as you type
+                        // (awaiting a full masters scrape here made the sheet lag).
+                        if (_customers.isEmpty) {
+                          unawaited(_loadPharmacyCustomers(silent: true));
+                        }
                         final picked = await _pickOrCreateName(
                           title: 'Customer (Pharmacy)',
                           options: _customers,
                           selected: _customer,
+                          matchContains: true,
+                          remoteSearch: (query) async {
+                            final login = context.read<LoginViewmodel>();
+                            var email = (login.loginEmail ?? '').trim();
+                            var pass = login.loginPassword ?? '';
+                            if (email.isEmpty || pass.isEmpty) {
+                              final saved = await AuthSessionStore.load();
+                              email = (saved?.email ?? '').trim();
+                              pass = saved?.password ?? '';
+                            }
+                            if (email.isEmpty || pass.isEmpty) {
+                              return const [];
+                            }
+                            // Website filters with /masters/customers?q=…
+                            // (not /masters/options/customers — that 404s).
+                            final rows = await FlutterCustomerInvoiceWebApi
+                                .fetchCustomerMasterDirectory(
+                              email: email,
+                              password: pass,
+                              apiToken: AuthSessionStore.currentApiToken,
+                              search: query,
+                              maxPages: 1,
+                            );
+                            return [
+                              for (final r in rows)
+                                if (r.name.trim().isNotEmpty)
+                                  _NamedOption(
+                                    name: r.name.trim(),
+                                    id: r.customerId,
+                                    creditLimitAmount: (r.creditLimit != null &&
+                                            r.creditLimit! > 0)
+                                        ? r.creditLimit
+                                        : null,
+                                  ),
+                            ];
+                          },
                           onCreate: (name) async {
-                            await BillNameStore.rememberCustomer(name);
-                            // Create pharmacy.customer immediately so website
-                            // Customer many2one has a real id on save.
+                            final trimmed = name.trim();
+                            if (trimmed.isEmpty) return;
+                            await BillNameStore.rememberCustomer(trimmed);
+                            // Keep the new name in the local list immediately.
+                            if (mounted) {
+                              final opt = _NamedOption(name: trimmed);
+                              setState(() {
+                                if (!_customers.any(
+                                  (c) =>
+                                      c.name.toLowerCase() ==
+                                      trimmed.toLowerCase(),
+                                )) {
+                                  _customers = [..._customers, opt]
+                                    ..sort(
+                                      (a, b) => a.name.toLowerCase().compareTo(
+                                            b.name.toLowerCase(),
+                                          ),
+                                    );
+                                }
+                              });
+                            }
+                            // Resolve pharmacy.customer id in the background.
                             try {
                               final sid = await _odooSessionId();
                               if (sid.isEmpty) return;
                               final id =
-                              await OdooRpcHelper.findOrCreatePharmacyCustomer(
+                                  await OdooRpcHelper.findOrCreatePharmacyCustomer(
                                 sessionId: sid,
-                                name: name,
+                                name: trimmed,
                                 address: _addressCtrl.text.trim(),
                                 phone: _phoneCtrl.text.trim(),
                               );
-                              if (id != null && mounted) {
-                                final opt = _NamedOption(name: name, id: id);
-                                setState(() {
-                                  _customers = [..._customers, opt]
+                              if (id == null || !mounted) return;
+                              final withId =
+                                  _NamedOption(name: trimmed, id: id);
+                              setState(() {
+                                if (_customer != null &&
+                                    _customer!.name.toLowerCase() ==
+                                        trimmed.toLowerCase()) {
+                                  _customer = _customer!.copyWith(id: id);
+                                }
+                                _customers = _customers
+                                    .map(
+                                      (c) => c.name.toLowerCase() ==
+                                              trimmed.toLowerCase()
+                                          ? c.copyWith(id: id)
+                                          : c,
+                                    )
+                                    .toList();
+                                if (!_customers.any((c) => c.id == id)) {
+                                  _customers = [..._customers, withId]
                                     ..sort(
-                                          (a, b) => a.name.toLowerCase().compareTo(
-                                        b.name.toLowerCase(),
-                                      ),
+                                      (a, b) => a.name
+                                          .toLowerCase()
+                                          .compareTo(b.name.toLowerCase()),
                                     );
-                                });
-                              }
+                                }
+                              });
                             } catch (e) {
                               if (kDebugMode) {
                                 debugPrint('create pharmacy.customer: $e');
@@ -5386,6 +7522,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                             _addressCtrl.clear();
                             _phoneCtrl.clear();
                             _paymentMode = 'Cash';
+                            _creditLimitExceeded = false;
+                            _creditLimitWarningBanner = null;
                           });
                           return;
                         }
@@ -5402,6 +7540,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                           );
                           if (match != null) resolved = match;
                         }
+                        // Show the name on the Customer field right away.
                         await _applyCustomerSelection(resolved);
                       },
                     ),
@@ -5504,6 +7643,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage> {
                 ),
               ),
               const SizedBox(height: 12),
+              if (_customer != null &&
+                  (_customer!.creditLimitAmount ?? 0) > 0)
+                _buildCreditLimitCard(),
               _Card(
                 title: 'Invoice Lines',
                 child: Column(
@@ -6346,21 +8488,27 @@ class _LineCardState extends State<_LineCard> {
             line.qty = v;
             widget.onChanged();
           },
-          onNext: () => _moveTo(_mrpFocus),
+          onNext: () => _moveTo(line.fromStock ? _disFocus : _mrpFocus),
         ),
-        _LineTextRow(
-          label: 'Mrp *',
-          controller: _mrpCtrl,
-          focusNode: _mrpFocus,
-          highlightError: err('Mrp'),
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          textInputAction: TextInputAction.next,
-          onChanged: (v) {
-            line.mrp = v;
-            widget.onChanged();
-          },
-          onNext: () => _moveTo(_disFocus),
-        ),
+        if (line.fromStock)
+          _LineReadOnlyRow(
+            label: 'Mrp *',
+            value: line.mrp.trim().isEmpty ? null : line.mrp,
+          )
+        else
+          _LineTextRow(
+            label: 'Mrp *',
+            controller: _mrpCtrl,
+            focusNode: _mrpFocus,
+            highlightError: err('Mrp'),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            textInputAction: TextInputAction.next,
+            onChanged: (v) {
+              line.mrp = v;
+              widget.onChanged();
+            },
+            onNext: () => _moveTo(_disFocus),
+          ),
         _LineTextRow(
           label: 'Dis',
           controller: _disCtrl,

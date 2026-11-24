@@ -45,12 +45,18 @@ class PaymentBookColorLegend extends StatelessWidget {
     super.key,
     this.hideStyles = const {},
     this.labelOverrides = const {},
+    this.selected,
+    this.onSelected,
   });
 
   /// Styles to omit from the legend (e.g. hide Cancel on Net Amount).
   final Set<PaymentBookRowStyle> hideStyles;
   /// Per-style label overrides (e.g. Draft → Pending on You Gave).
   final Map<PaymentBookRowStyle, String> labelOverrides;
+  /// Currently selected color filter (null = default / all for that screen).
+  final PaymentBookRowStyle? selected;
+  /// When set, legend colours become the status filter (tap again to clear).
+  final ValueChanged<PaymentBookRowStyle?>? onSelected;
 
   static const _items = <(PaymentBookRowStyle, String)>[
     (PaymentBookRowStyle.walkIn, 'Walk-in / Cash'),
@@ -60,37 +66,102 @@ class PaymentBookColorLegend extends StatelessWidget {
     (PaymentBookRowStyle.cancel, 'Cancel'),
   ];
 
+  /// Walk-in / Cash legend colour also covers plain cash (`normal`) rows.
+  static bool matches(PaymentBookRowStyle style, PaymentBookRowStyle? selected) {
+    if (selected == null) return true;
+    if (selected == PaymentBookRowStyle.walkIn) {
+      return style == PaymentBookRowStyle.walkIn ||
+          style == PaymentBookRowStyle.normal;
+    }
+    return style == selected;
+  }
+
   @override
   Widget build(BuildContext context) {
+    final tappable = onSelected != null;
     return Wrap(
       spacing: 10,
       runSpacing: 6,
       children: [
         for (final item in _items)
           if (!hideStyles.contains(item.$1))
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    color: PaymentBookStyleColors.of(item.$1),
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Text(
-                  labelOverrides[item.$1] ?? item.$2,
-                  style: TextStyle(
-                    color: PaymentBookStyleColors.of(item.$1),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
+            _LegendSwatch(
+              style: item.$1,
+              label: labelOverrides[item.$1] ?? item.$2,
+              selected: selected == item.$1,
+              tappable: tappable,
+              onTap: tappable
+                  ? () {
+                      // Tap again clears back to the screen's default filter.
+                      onSelected!(selected == item.$1 ? null : item.$1);
+                    }
+                  : null,
             ),
       ],
+    );
+  }
+}
+
+class _LegendSwatch extends StatelessWidget {
+  const _LegendSwatch({
+    required this.style,
+    required this.label,
+    required this.selected,
+    required this.tappable,
+    this.onTap,
+  });
+
+  final PaymentBookRowStyle style;
+  final String label;
+  final bool selected;
+  final bool tappable;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = PaymentBookStyleColors.of(style);
+    final child = AnimatedContainer(
+      duration: const Duration(milliseconds: 150),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      decoration: BoxDecoration(
+        color: selected ? color.withValues(alpha: 0.14) : Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: selected ? color : Colors.transparent,
+          width: 1.4,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: TextStyle(
+              color: color,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!tappable) return child;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: child,
+      ),
     );
   }
 }

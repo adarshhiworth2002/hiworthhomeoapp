@@ -52,10 +52,22 @@ class _AmountBookInvoiceTablePageState extends State<AmountBookInvoiceTablePage>
     startLiveRefresh(
       () async {
         if (!mounted) return;
-        // Soft refresh payment lines only — skip full Cash Book fetch.
+        final model = context.read<AmountBookViewModel>();
+        // Live head sync drops cancelled payments from Cash Book.
+        await model.fetch(context, silent: true, headOnly: true);
+        if (!mounted) return;
+        final paymentId = widget.paymentId;
+        if (paymentId != null &&
+            model.payments.every((p) => p.id != paymentId)) {
+          if (Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+          return;
+        }
         await _ensurePaymentLines(force: true, silent: true);
       },
-      interval: const Duration(seconds: 5),
+      interval: const Duration(milliseconds: 1500),
+      immediate: true,
     );
   }
 

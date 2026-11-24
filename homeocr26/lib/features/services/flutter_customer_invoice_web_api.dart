@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'appConfig.dart';
 import 'auth_session_store.dart';
 import 'endPoints.dart';
+import 'odoo_rpc_helper.dart' show InvoiceDraftResult;
 import 'session_helper.dart';
 import 'WebApi/web_api_impl.dart';
 
@@ -21,10 +22,45 @@ class FlutterCustomerInvoiceWebApi {
   static DateTime? _cachedWebsiteCookiesAt;
   static const Duration _websiteCookieTtl = Duration(minutes: 25);
 
+  /// In-flight cookie login so Save warm + header do not double-login.
+  static Future<Map<String, String>?>? _websiteCookiesInFlight;
+  static String? _websiteCookiesInFlightKey;
+
+  /// Fresh edit HTML from [prefetchInvoiceEditForm] (same invoice, ~45s).
+  static String? _cachedEditHtml;
+  static int? _cachedEditHtmlInvoiceId;
+  static DateTime? _cachedEditHtmlAt;
+  static const Duration _editHtmlTtl = Duration(seconds: 45);
+  static Future<String?>? _editHtmlInFlight;
+  static int? _editHtmlInFlightInvoiceId;
+
   static void clearWebsiteSessionCache() {
     _cachedWebsiteCookies = null;
     _cachedWebsiteCookieKey = null;
     _cachedWebsiteCookiesAt = null;
+    _websiteCookiesInFlight = null;
+    _websiteCookiesInFlightKey = null;
+    invalidateInvoiceEditFormCache();
+  }
+
+  /// Drop cached edit HTML after line restock / re-add so header PUT cannot
+  /// re-submit a pre-mutation form (which revives old batch / qty / entry).
+  static void invalidateInvoiceEditFormCache({int? invoiceId}) {
+    if (invoiceId != null &&
+        invoiceId > 0 &&
+        _cachedEditHtmlInvoiceId != null &&
+        _cachedEditHtmlInvoiceId != invoiceId) {
+      return;
+    }
+    _cachedEditHtml = null;
+    _cachedEditHtmlInvoiceId = null;
+    _cachedEditHtmlAt = null;
+    if (invoiceId == null ||
+        invoiceId <= 0 ||
+        _editHtmlInFlightInvoiceId == invoiceId) {
+      _editHtmlInFlight = null;
+      _editHtmlInFlightInvoiceId = null;
+    }
   }
 
   /// Warm Laravel web cookies so the next print HTML/PDF skips re-login.
@@ -703,6 +739,8 @@ class FlutterCustomerInvoiceWebApi {
   ///
   /// Fast path: Flutter `/api/flutter/*` or JSON PUT with bearer (no login /
   /// no multi-MB edit HTML). Slow path: cached website session + form PUT.
+  /// Optional per-line values overlaid onto the website edit form before PUT
+  /// so qty / Dis% / tax / MRP edits survive the header save (Laravel path).
   static Future<bool> updateInvoiceHeader({
     required int invoiceId,
     required String email,
@@ -716,6 +754,19 @@ class FlutterCustomerInvoiceWebApi {
     String? address,
     String? phone,
     String? paymentMode,
+    String? doctor,
+    int? doctorId,
+    String? gstType,
+    int? discountCategoryId,
+    String? discountCategoryName,
+    bool clearDiscountCategory = false,
+    String? discountType,
+    double? discountRate,
+    String? expense,
+    double? expenseAmt,
+    String? remarks,
+    String? verifiedBy,
+    List<Map<String, dynamic>>? lineOverlays,
     String? sessionId,
     String? apiToken,
   }) async {
@@ -730,33 +781,37 @@ class FlutterCustomerInvoiceWebApi {
     if (bearer.isEmpty) bearer = (sessionId ?? '').trim();
     final sid = (sessionId ?? '').trim();
 
-    // 1) Flutter API — same token as add_to_invoice (no website scrape).
-    final viaFlutter = await _tryFlutterHeaderApis(
-      invoiceId: invoiceId,
-      customerName: customerName,
-      customerId: customerId,
-      clearCustomer: clearCustomer,
-      billedBy: billedBy,
-      responsiblePerson: responsiblePerson,
-      responsiblePersonId: responsiblePersonId,
-      address: address,
-      phone: phone,
-      paymentMode: paymentMode,
-      sessionId: sid.isNotEmpty ? sid : bearer,
-    );
-    if (viaFlutter) {
-      if (kDebugMode) {
-        debugPrint(
-          'FlutterCustomerInvoiceWebApi: header #$invoiceId via flutter API',
-        );
+    // Fast Save (Laravel): flutter header routes 404 and bearer JSON hits
+    // CSRF 419 — skip those probes and go straight to the website form.
+    if (AppConfig.odooRpcEnabled) {
+      // 1) Flutter API — same token as add_to_invoice (no website scrape).
+      final viaFlutter = await _tryFlutterHeaderApis(
+        invoiceId: invoiceId,
+        customerName: customerName,
+        customerId: customerId,
+        clearCustomer: clearCustomer,
+        billedBy: billedBy,
+        responsiblePerson: responsiblePerson,
+        responsiblePersonId: responsiblePersonId,
+        address: address,
+        phone: phone,
+        paymentMode: paymentMode,
+        sessionId: sid.isNotEmpty ? sid : bearer,
+      );
+      if (viaFlutter) {
+        if (kDebugMode) {
+          debugPrint(
+            'FlutterCustomerInvoiceWebApi: header #$invoiceId via flutter API',
+          );
+        }
+        return true;
       }
-      return true;
     }
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
-      // 2) JSON PUT with bearer only (skips login + 3MB edit page).
-      if (bearer.isNotEmpty) {
+      if (AppConfig.odooRpcEnabled && bearer.isNotEmpty) {
+        // 2) JSON PUT with bearer only (skips login + 3MB edit page).
         final viaJson = await _tryJsonHeaderUpdate(
           client: client,
           base: base,
@@ -794,40 +849,53 @@ class FlutterCustomerInvoiceWebApi {
       );
       if (cookies == null) return false;
 
-      String? pageHtml;
+      // Prefer HTML already downloaded during Save (prefetch after lines).
+      if (_editHtmlInFlight != null &&
+          _editHtmlInFlightInvoiceId == invoiceId) {
+        await _editHtmlInFlight;
+      }
+      String? pageHtml = _takeCachedEditHtml(invoiceId);
       var referer = '$base/customer-invoices/$invoiceId/edit';
-      for (final path in [
-        '/customer-invoices/$invoiceId/edit',
-        '/customer-invoices/$invoiceId',
-      ]) {
-        final page = await _request(
-          client,
-          method: 'GET',
-          uri: Uri.parse('$base$path'),
-          cookies: cookies,
-          bearerToken: bearer,
-          followRedirects: false,
-        );
-        final html = await page.transform(utf8.decoder).join();
-        _storeCookies(cookies, page.cookies, page.headers);
-        final loc = _locationOf(page, html);
-        if (_isLoginRedirect(page.statusCode, loc, html)) {
-          clearWebsiteSessionCache();
-          return false;
+      if (pageHtml == null) {
+        for (final path in [
+          '/customer-invoices/$invoiceId/edit',
+          '/customer-invoices/$invoiceId',
+        ]) {
+          final page = await _request(
+            client,
+            method: 'GET',
+            uri: Uri.parse('$base$path'),
+            cookies: cookies,
+            bearerToken: bearer,
+            followRedirects: false,
+          );
+          final html = await page.transform(utf8.decoder).join();
+          _storeCookies(cookies, page.cookies, page.headers);
+          final loc = _locationOf(page, html);
+          if (_isLoginRedirect(page.statusCode, loc, html)) {
+            clearWebsiteSessionCache();
+            return false;
+          }
+          if (page.statusCode >= 400) continue;
+          pageHtml = html;
+          referer = '$base$path';
+          break;
         }
-        if (page.statusCode >= 400) continue;
-        pageHtml = html;
-        referer = '$base$path';
-        break;
       }
       if (pageHtml == null) return false;
 
+      // Parse only the invoice <form> (~line fields), not the trailing modals
+      // / scripts in the multi-MB edit HTML.
+      final formHtml = _invoiceFormHtmlSlice(pageHtml);
+
       final formToken =
-          _extractCsrf(pageHtml) ?? _extractMetaCsrf(pageHtml);
+          _extractCsrf(formHtml) ??
+          _extractCsrf(pageHtml) ??
+          _extractMetaCsrf(pageHtml);
       final headerToken = _xsrfFromCookies(cookies) ?? formToken;
       if (formToken == null || formToken.isEmpty) return false;
 
-      final form = _parseFormFields(pageHtml);
+      final form = _parseFormFields(formHtml);
       form['_token'] = formToken;
       _applyHeaderFieldsToForm(
         form,
@@ -841,7 +909,22 @@ class FlutterCustomerInvoiceWebApi {
         address: address,
         phone: phone,
         paymentMode: paymentMode,
+        doctor: doctor,
+        doctorId: doctorId,
+        gstType: gstType,
+        discountCategoryId: discountCategoryId,
+        discountCategoryName: discountCategoryName,
+        clearDiscountCategory: clearDiscountCategory,
+        discountType: discountType,
+        discountRate: discountRate,
+        expense: expense,
+        expenseAmt: expenseAmt,
+        remarks: remarks,
+        verifiedBy: verifiedBy,
       );
+      if (lineOverlays != null && lineOverlays.isNotEmpty) {
+        _applyLineFieldOverlays(form, lineOverlays);
+      }
 
       var updated = false;
       for (final method in const ['PUT', 'PATCH']) {
@@ -1218,6 +1301,42 @@ class FlutterCustomerInvoiceWebApi {
       return Map<String, String>.from(_cachedWebsiteCookies!);
     }
 
+    final inFlight = _websiteCookiesInFlight;
+    if (inFlight != null && _websiteCookiesInFlightKey == key) {
+      final shared = await inFlight;
+      if (shared != null && shared.isNotEmpty) {
+        return Map<String, String>.from(shared);
+      }
+    }
+
+    final future = _obtainWebsiteCookiesUncached(
+      client: client,
+      base: base,
+      email: email,
+      password: password,
+      bearerToken: bearerToken,
+      key: key,
+    );
+    _websiteCookiesInFlight = future;
+    _websiteCookiesInFlightKey = key;
+    try {
+      return await future;
+    } finally {
+      if (identical(_websiteCookiesInFlight, future)) {
+        _websiteCookiesInFlight = null;
+        _websiteCookiesInFlightKey = null;
+      }
+    }
+  }
+
+  static Future<Map<String, String>?> _obtainWebsiteCookiesUncached({
+    required HttpClient client,
+    required String base,
+    required String email,
+    required String password,
+    required String bearerToken,
+    required String key,
+  }) async {
     final cookies = <String, String>{};
     final loginGet = await _request(
       client,
@@ -1275,8 +1394,127 @@ class FlutterCustomerInvoiceWebApi {
 
     _cachedWebsiteCookies = Map<String, String>.from(cookies);
     _cachedWebsiteCookieKey = key;
-    _cachedWebsiteCookiesAt = now;
+    _cachedWebsiteCookiesAt = DateTime.now();
     return cookies;
+  }
+
+  /// Download invoice edit HTML during Save (overlaps qty sync) so header PUT
+  /// can reuse it instead of waiting on a second multi-MB GET.
+  static Future<void> prefetchInvoiceEditForm({
+    required int invoiceId,
+    required String email,
+    required String password,
+    String? apiToken,
+  }) async {
+    if (invoiceId <= 0) return;
+    final login = email.trim();
+    final pass = password;
+    if (login.isEmpty || pass.isEmpty) return;
+
+    final now = DateTime.now();
+    if (_cachedEditHtml != null &&
+        _cachedEditHtmlInvoiceId == invoiceId &&
+        _cachedEditHtmlAt != null &&
+        now.difference(_cachedEditHtmlAt!) < _editHtmlTtl) {
+      return;
+    }
+    if (_editHtmlInFlight != null &&
+        _editHtmlInFlightInvoiceId == invoiceId) {
+      await _editHtmlInFlight;
+      return;
+    }
+
+    final future = _downloadInvoiceEditHtml(
+      invoiceId: invoiceId,
+      email: login,
+      password: pass,
+      apiToken: apiToken,
+    );
+    _editHtmlInFlight = future;
+    _editHtmlInFlightInvoiceId = invoiceId;
+    try {
+      await future;
+    } finally {
+      if (identical(_editHtmlInFlight, future)) {
+        _editHtmlInFlight = null;
+        _editHtmlInFlightInvoiceId = null;
+      }
+    }
+  }
+
+  static String? _takeCachedEditHtml(int invoiceId) {
+    final at = _cachedEditHtmlAt;
+    final html = _cachedEditHtml;
+    if (html == null ||
+        _cachedEditHtmlInvoiceId != invoiceId ||
+        at == null ||
+        DateTime.now().difference(at) >= _editHtmlTtl) {
+      return null;
+    }
+    // One-shot: lines may change after this Save's header write.
+    _cachedEditHtml = null;
+    _cachedEditHtmlInvoiceId = null;
+    _cachedEditHtmlAt = null;
+    return html;
+  }
+
+  static Future<String?> _downloadInvoiceEditHtml({
+    required int invoiceId,
+    required String email,
+    required String password,
+    String? apiToken,
+  }) async {
+    final base = AppConfig.webViewBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    final bearer = (apiToken ?? AuthSessionStore.currentApiToken).trim();
+    try {
+      final cookies = await _obtainWebsiteCookies(
+        client: client,
+        base: base,
+        email: email,
+        password: password,
+        bearerToken: bearer,
+      );
+      if (cookies == null || cookies.isEmpty) return null;
+
+      for (final path in [
+        '/customer-invoices/$invoiceId/edit',
+        '/customer-invoices/$invoiceId',
+      ]) {
+        final page = await _request(
+          client,
+          method: 'GET',
+          uri: Uri.parse('$base$path'),
+          cookies: cookies,
+          bearerToken: bearer,
+          followRedirects: false,
+        );
+        final html = await page.transform(utf8.decoder).join();
+        _storeCookies(cookies, page.cookies, page.headers);
+        final loc = _locationOf(page, html);
+        if (_isLoginRedirect(page.statusCode, loc, html)) {
+          clearWebsiteSessionCache();
+          return null;
+        }
+        if (page.statusCode >= 400) continue;
+        if (html.length < 500) continue;
+        _cachedEditHtml = html;
+        _cachedEditHtmlInvoiceId = invoiceId;
+        _cachedEditHtmlAt = DateTime.now();
+        return html;
+      }
+      return null;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi._downloadInvoiceEditHtml: $e',
+        );
+      }
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   static Future<bool> _tryFlutterHeaderApis({
@@ -1385,6 +1623,18 @@ class FlutterCustomerInvoiceWebApi {
     String? address,
     String? phone,
     String? paymentMode,
+    String? doctor,
+    int? doctorId,
+    String? gstType,
+    int? discountCategoryId,
+    String? discountCategoryName,
+    bool clearDiscountCategory = false,
+    String? discountType,
+    double? discountRate,
+    String? expense,
+    double? expenseAmt,
+    String? remarks,
+    String? verifiedBy,
   }) {
     void setKeys(List<String> keys, String value) {
       for (final key in form.keys.toList(growable: false)) {
@@ -1404,6 +1654,9 @@ class FlutterCustomerInvoiceWebApi {
         }
       }
     }
+
+    String fmtNum(double n) =>
+        n == n.roundToDouble() ? n.toInt().toString() : n.toStringAsFixed(2);
 
     if (clearCustomer || ((customerName ?? '').trim().isEmpty && customerId == null)) {
       setKeys(const [
@@ -1474,17 +1727,223 @@ class FlutterCustomerInvoiceWebApi {
       }
     }
 
+    final doctorName = (doctor ?? '').trim();
+    final docId = doctorId != null && doctorId > 0 ? doctorId : null;
+    if (docId != null || doctorName.isNotEmpty) {
+      final html = pageHtml ?? '';
+      final resolvedId = docId != null
+          ? '$docId'
+          : _resolveSelectOptionValue(
+              html,
+              const ['doctor_id', 'doctor', 'doctor_name'],
+              doctorName,
+            );
+      final writeValue =
+          (resolvedId != null && resolvedId.isNotEmpty) ? resolvedId : doctorName;
+      if (writeValue.isNotEmpty) {
+        setKeys(const ['doctor_id', 'doctor', 'doctor_name'], writeValue);
+      }
+      if (doctorName.isNotEmpty) {
+        setKeys(const ['doctor_name', 'doctor'], doctorName);
+      }
+    }
+
     final addr = (address ?? '').trim();
-    if (addr.isNotEmpty) {
-      setKeys(const ['address', 'manual_address'], addr);
-    }
+    // Always write so clears stick (empty string clears on website).
+    setKeys(const ['address', 'manual_address'], addr);
     final ph = (phone ?? '').trim();
-    if (ph.isNotEmpty) {
-      setKeys(const ['phone', 'phone_no'], ph);
-    }
+    setKeys(const ['phone', 'phone_no'], ph);
     final mode = (paymentMode ?? '').trim();
     if (mode.isNotEmpty) {
       setKeys(const ['payment_mode'], mode.toLowerCase());
+    }
+
+    final gst = (gstType ?? '').trim();
+    if (gst.isNotEmpty) {
+      final html = pageHtml ?? '';
+      final resolved = _resolveSelectOptionValue(
+            html,
+            const ['gst_type', 'gst_type_id', 'tax_type'],
+            gst,
+          ) ??
+          gst;
+      setKeys(const ['gst_type', 'gst_type_id', 'tax_type'], resolved);
+    }
+
+    if (clearDiscountCategory) {
+      setKeys(const [
+        'discount_category_id',
+        'discount_category',
+        'price_category_id',
+        'price_category',
+        'cus_dis',
+        'cus_dis_id',
+      ], '');
+    } else {
+      final catName = (discountCategoryName ?? '').trim();
+      final catId =
+          discountCategoryId != null && discountCategoryId > 0
+              ? discountCategoryId
+              : null;
+      if (catId != null || catName.isNotEmpty) {
+        final html = pageHtml ?? '';
+        final resolvedId = catId != null
+            ? '$catId'
+            : _resolveSelectOptionValue(
+                html,
+                const [
+                  'discount_category_id',
+                  'discount_category',
+                  'price_category_id',
+                  'price_category',
+                  'cus_dis_id',
+                  'cus_dis',
+                ],
+                catName,
+              );
+        final writeValue =
+            (resolvedId != null && resolvedId.isNotEmpty) ? resolvedId : catName;
+        if (writeValue.isNotEmpty) {
+          setKeys(const [
+            'discount_category_id',
+            'discount_category',
+            'price_category_id',
+            'price_category',
+            'cus_dis_id',
+            'cus_dis',
+          ], writeValue);
+        }
+      }
+    }
+
+    final discType = (discountType ?? '').trim().toLowerCase();
+    if (discType.isNotEmpty) {
+      final websiteType = discType.contains('rupee') || discType.contains('amount')
+          ? 'amount'
+          : 'percentage';
+      setKeys(const ['discount_type', 'bill_discount_type'], websiteType);
+    }
+    if (discountRate != null) {
+      setKeys(const [
+        'discount_rate',
+        'discount_amount',
+        'bill_discount',
+        'discount',
+      ], fmtNum(discountRate));
+    }
+
+    setKeys(const ['expense', 'expense_text', 'expense_note'], (expense ?? '').trim());
+    if (expenseAmt != null) {
+      setKeys(const ['expense_amt', 'expense_amount'], fmtNum(expenseAmt));
+    } else if ((expense ?? '').trim().isEmpty) {
+      // Leave existing expense_amt alone when neither text nor amount provided.
+    }
+    setKeys(const ['remarks', 'remark', 'note', 'notes'], (remarks ?? '').trim());
+    setKeys(const ['verified_by', 'verified_by_name'], (verifiedBy ?? '').trim());
+  }
+
+  /// Push current UI line qty / Dis% / tax / MRP onto `lines[i][…]` form rows
+  /// matched by `entry_stock_id` (website edit form key).
+  static void _applyLineFieldOverlays(
+    Map<String, String> form,
+    List<Map<String, dynamic>> overlays,
+  ) {
+    final entryRe = RegExp(
+      r'^lines\[(\d+)\]\[entry_stock_id\]$',
+      caseSensitive: false,
+    );
+    String fmt(num n) =>
+        n == n.roundToDouble() ? n.toInt().toString() : n.toStringAsFixed(2);
+
+    for (final overlay in overlays) {
+      final entryId = overlay['entry_stock_id'];
+      final entryStr = entryId is int
+          ? '$entryId'
+          : int.tryParse('${entryId ?? ''}')?.toString();
+      if (entryStr == null || entryStr.isEmpty || entryStr == '0') continue;
+
+      // One UI overlay per entry_stock_id. Qty 0 / removed → strip the row
+      // (site qty min is 0.01; omit row = delete + restock). Extra HTML rows
+      // with the same entry are stripped so they cannot revive a remove.
+      final qty = overlay['qty'] ?? overlay['quantity'];
+      final removeRow = qty is num && qty <= 0.0001;
+      if (removeRow) {
+        _stripLineRowsByEntryStock(
+          form,
+          entryStockId: int.parse(entryStr),
+        );
+        continue;
+      }
+
+      var appliedPrimary = false;
+      for (final e in form.entries.toList(growable: false)) {
+        final m = entryRe.firstMatch(e.key);
+        if (m == null) continue;
+        if (e.value.trim() != entryStr) continue;
+        final idx = m.group(1)!;
+
+        if (appliedPrimary) {
+          _stripFormLineIndex(form, idx);
+          continue;
+        }
+        appliedPrimary = true;
+
+        if (qty is num) {
+          final q = fmt(qty);
+          form['lines[$idx][qty]'] = q;
+          form['lines[$idx][quantity]'] = q;
+          if (form.containsKey('lines[$idx][product_uom_qty]')) {
+            form['lines[$idx][product_uom_qty]'] = q;
+          }
+        }
+
+        final disc = overlay['discount'] ?? overlay['discount_percent'];
+        if (disc is num) {
+          final d = fmt(disc);
+          form['lines[$idx][discount]'] = d;
+          form['lines[$idx][discount_percent]'] = d;
+          form['lines[$idx][dis]'] = d;
+        }
+
+        final tax = overlay['tax'] ?? overlay['tax_percent'];
+        if (tax is num) {
+          final t = fmt(tax);
+          form['lines[$idx][tax]'] = t;
+          form['lines[$idx][tax_percent]'] = t;
+          form['lines[$idx][gst]'] = t;
+          form['lines[$idx][gst_percent]'] = t;
+        }
+
+        final mrp = overlay['mrp'] ?? overlay['price_unit'];
+        if (mrp is num && mrp > 0) {
+          final p = fmt(mrp);
+          form['lines[$idx][mrp]'] = p;
+          form['lines[$idx][price_unit]'] = p;
+          form['lines[$idx][unit_price]'] = p;
+          form['lines[$idx][unit_p]'] = p;
+        }
+
+        final batch = (overlay['batch'] ?? overlay['batch_no'] ?? '')
+            .toString()
+            .trim();
+        if (batch.isNotEmpty) {
+          form['lines[$idx][batch]'] = batch;
+          form['lines[$idx][batch_no]'] = batch;
+          form['lines[$idx][lot_name]'] = batch;
+        }
+
+        final hsn = (overlay['hsn'] ?? '').toString().trim();
+        if (hsn.isNotEmpty) {
+          form['lines[$idx][hsn]'] = hsn;
+          form['lines[$idx][hsn_code]'] = hsn;
+        }
+
+        final rack = (overlay['rack'] ?? '').toString().trim();
+        if (rack.isNotEmpty) {
+          form['lines[$idx][rack]'] = rack;
+          form['lines[$idx][rack_no]'] = rack;
+        }
+      }
     }
   }
 
@@ -1646,10 +2105,12 @@ class FlutterCustomerInvoiceWebApi {
     return null;
   }
 
-  /// Customer Advance / Old Balance from invoice/customer edit form HTML.
+  /// Customer Advance / Old Balance / Credit Limit from invoice/customer edit
+  /// form HTML.
   ///
   /// Never treats Credit Limit / Remaining as Advance (common form mix-up).
-  static ({double? advance, double? oldBalance})? parseCustomerFormBalances(
+  static ({double? advance, double? oldBalance, double? creditLimit})?
+      parseCustomerFormBalances(
     String html,
   ) {
     final form = _parseFormFields(html);
@@ -1746,8 +2207,14 @@ class FlutterCustomerInvoiceWebApi {
       advance = null;
     }
 
-    if (advance == null && oldBalance == null) return null;
-    return (advance: advance, oldBalance: oldBalance);
+    if (advance == null && oldBalance == null && creditLimitAmt == null) {
+      return null;
+    }
+    return (
+      advance: advance,
+      oldBalance: oldBalance,
+      creditLimit: creditLimitAmt,
+    );
   }
 
   /// Login + load Responsible Person master list (same as website
@@ -1934,7 +2401,14 @@ class FlutterCustomerInvoiceWebApi {
   /// Parse `/masters/options/responsibles` JSON (array or `{results|data|options}`).
   static List<({int? id, String name})> parseResponsibleOptionsJson(
     String body,
-  ) {
+  ) =>
+      parseMasterOptionsJson(body, extraListKeys: const ['responsibles']);
+
+  /// Parse `/masters/options/customers` (or responsibles) JSON.
+  static List<({int? id, String name})> parseMasterOptionsJson(
+    String body, {
+    List<String> extraListKeys = const [],
+  }) {
     final trimmed = body.trim();
     if (trimmed.isEmpty) return const [];
     try {
@@ -1946,8 +2420,16 @@ class FlutterCustomerInvoiceWebApi {
             map['data'] ??
             map['options'] ??
             map['items'] ??
-            map['responsibles'] ??
+            map['customers'] ??
             map['rows'];
+        if (list == null) {
+          for (final key in extraListKeys) {
+            if (map[key] != null) {
+              list = map[key];
+              break;
+            }
+          }
+        }
       }
       if (list is! List) return const [];
       final out = <({int? id, String name})>[];
@@ -1982,6 +2464,126 @@ class FlutterCustomerInvoiceWebApi {
     } catch (_) {
       return const [];
     }
+  }
+
+  /// Website customer search (`#invoice-customer` combobox).
+  ///
+  /// There is no `/masters/options/customers` on this Laravel build — the
+  /// masters list filters with `GET /masters/customers?q=…` (≈87 pages total).
+  static Future<List<({int? id, String name})>> fetchCustomerOptions({
+    required String email,
+    required String password,
+    String? apiToken,
+    String? search,
+    int? invoiceId,
+  }) async {
+    final login = email.trim();
+    final pass = password;
+    if (login.isEmpty || pass.isEmpty) return const [];
+    final q = (search ?? '').trim();
+
+    // Masters HTML `?q=` is the working search (options/customers → 404).
+    final directory = await fetchCustomerMasterDirectory(
+      email: login,
+      password: pass,
+      apiToken: apiToken,
+      search: q.isEmpty ? null : q,
+      maxPages: q.isEmpty ? 3 : 5,
+    );
+    if (directory.isNotEmpty) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi: customer options '
+          '${directory.length} via masters?q'
+          '${q.isNotEmpty ? '=$q' : ' (browse)'}',
+        );
+      }
+      return [
+        for (final r in directory)
+          if (r.name.trim().isNotEmpty) (id: r.customerId, name: r.name.trim()),
+      ];
+    }
+    return const [];
+  }
+
+  static Future<List<({int? id, String name})>> _fetchMasterOptionsJson({
+    required HttpClient client,
+    required String base,
+    required String path,
+    required Map<String, String> cookies,
+    required String bearerToken,
+    List<String> extraListKeys = const [],
+  }) async {
+    try {
+      final uri = path.startsWith('http')
+          ? Uri.parse(path)
+          : Uri.parse('$base${path.startsWith('/') ? '' : '/'}$path');
+      final res = await _request(
+        client,
+        method: 'GET',
+        uri: uri,
+        cookies: cookies,
+        bearerToken: bearerToken,
+        followRedirects: false,
+      );
+      final body = await res.transform(utf8.decoder).join();
+      _storeCookies(cookies, res.cookies, res.headers);
+      final loc = _locationOf(res, body);
+      if (_isLoginRedirect(res.statusCode, loc, body)) return const [];
+      if (res.statusCode < 200 || res.statusCode >= 300) return const [];
+      return parseMasterOptionsJson(body, extraListKeys: extraListKeys);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi._fetchMasterOptionsJson: $e',
+        );
+      }
+      return const [];
+    }
+  }
+
+  /// Parse `<select id="…customer…">` options from invoice create/edit HTML.
+  static List<({int? id, String name})> parseCustomerSelectOptions(String html) {
+    final selectRe = RegExp(
+      r'''<select\b[^>]*(?:id|name)\s*=\s*["'][^"']*customer[^"']*["'][^>]*>([\s\S]*?)</select>''',
+      caseSensitive: false,
+    );
+    final match = selectRe.firstMatch(html);
+    if (match == null) return const [];
+    final optionRe = RegExp(
+      r'''<option\b([^>]*)>([\s\S]*?)</option>''',
+      caseSensitive: false,
+    );
+    final out = <({int? id, String name})>[];
+    final seen = <String>{};
+    for (final m in optionRe.allMatches(match.group(1) ?? '')) {
+      final attrs = m.group(1) ?? '';
+      final label = _decodeHtmlEntities(
+        (m.group(2) ?? '')
+            .replaceAll(RegExp(r'<[^>]+>'), ' ')
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim(),
+      );
+      if (label.isEmpty ||
+          label == '—' ||
+          label == '-' ||
+          label.toLowerCase() == 'select' ||
+          label.toLowerCase().startsWith('type to') ||
+          label.toLowerCase().startsWith('select customer')) {
+        continue;
+      }
+      final key = label.toLowerCase();
+      if (!seen.add(key)) continue;
+      final value = RegExp(
+        r'''\bvalue\s*=\s*["']([^"']*)["']''',
+        caseSensitive: false,
+      ).firstMatch(attrs)?.group(1);
+      out.add((
+        id: int.tryParse((value ?? '').trim()),
+        name: label,
+      ));
+    }
+    return out;
   }
 
   /// Read selected responsible person from website invoice edit page.
@@ -2079,8 +2681,9 @@ class FlutterCustomerInvoiceWebApi {
     }
   }
 
-  /// Read Advance / Old Balance from website invoice edit (Laravel, no Odoo).
-  static Future<({double? advance, double? oldBalance})?>
+  /// Read Advance / Old Balance / Credit Limit from website invoice edit
+  /// (Laravel, no Odoo).
+  static Future<({double? advance, double? oldBalance, double? creditLimit})?>
       fetchCustomerFormBalances({
     required int invoiceId,
     required String email,
@@ -2135,7 +2738,8 @@ class FlutterCustomerInvoiceWebApi {
           if (kDebugMode) {
             debugPrint(
               'FlutterCustomerInvoiceWebApi: balances via $path '
-              'advance=${hit.advance} old=${hit.oldBalance}',
+              'advance=${hit.advance} old=${hit.oldBalance} '
+              'credit=${hit.creditLimit}',
             );
           }
           return hit;
@@ -2155,11 +2759,16 @@ class FlutterCustomerInvoiceWebApi {
   }
 
   /// Masters → Customers list/edit (`/masters/customers`) — source of truth for
-  /// Old Balance / Advance on the website (not invoice list APIs).
+  /// Old Balance / Advance / Credit Limit on the website (not invoice list APIs).
   ///
   /// [listOnly] skips the edit-form round-trip (faster live refresh for Old Balance).
   static Future<
-          ({double? advance, double? oldBalance, int? customerId})?>
+          ({
+            double? advance,
+            double? oldBalance,
+            int? customerId,
+            double? creditLimit,
+          })?>
       fetchCustomerMasterBalances({
     required String customerName,
     required String email,
@@ -2189,9 +2798,20 @@ class FlutterCustomerInvoiceWebApi {
       if (cookies == null) return null;
 
       int? id = customerId != null && customerId > 0 ? customerId : null;
-      ({double? advance, double? oldBalance, int? customerId})? fromList;
+      ({
+        double? advance,
+        double? oldBalance,
+        int? customerId,
+        double? creditLimit,
+      })? fromList;
 
-      Future<({double? advance, double? oldBalance, int? customerId})?>
+      Future<
+          ({
+            double? advance,
+            double? oldBalance,
+            int? customerId,
+            double? creditLimit,
+          })?>
           readEditForm(int formId) async {
         for (final path in [
           '/masters/customers/$formId/edit',
@@ -2215,17 +2835,20 @@ class FlutterCustomerInvoiceWebApi {
           if (page.statusCode >= 400) continue;
           final form = parseCustomerFormBalances(html);
           if (form != null &&
-              (form.advance != null || form.oldBalance != null)) {
+              (form.advance != null ||
+                  form.oldBalance != null ||
+                  form.creditLimit != null)) {
             final merged = (
               advance: form.advance ?? fromList?.advance,
               oldBalance: form.oldBalance ?? fromList?.oldBalance,
               customerId: formId,
+              creditLimit: form.creditLimit ?? fromList?.creditLimit,
             );
             if (kDebugMode) {
               debugPrint(
                 'FlutterCustomerInvoiceWebApi: master form balances '
                 '$name #$formId advance=${merged.advance} '
-                'old=${merged.oldBalance}',
+                'old=${merged.oldBalance} credit=${merged.creditLimit}',
               );
             }
             return merged;
@@ -2234,7 +2857,7 @@ class FlutterCustomerInvoiceWebApi {
         return null;
       }
 
-      // Fast live path: known id → edit form (Advance + Old Balance).
+      // Fast live path: known id → edit form (Advance + Old Balance + Credit).
       if (!listOnly && id != null && id > 0) {
         final formHit = await readEditForm(id);
         if (formHit != null) return formHit;
@@ -2275,7 +2898,8 @@ class FlutterCustomerInvoiceWebApi {
           if (kDebugMode) {
             debugPrint(
               'FlutterCustomerInvoiceWebApi: master list balances '
-              '$name advance=${hit.advance} old=${hit.oldBalance}',
+              '$name advance=${hit.advance} old=${hit.oldBalance} '
+              'credit=${hit.creditLimit}',
             );
           }
           if (listOnly) return hit;
@@ -2310,12 +2934,52 @@ class FlutterCustomerInvoiceWebApi {
         (oldBalance != null && oldBalance != 0);
   }
 
-  /// Parse Old Balance / Advance from `/masters/customers` HTML table.
-  static ({double? advance, double? oldBalance, int? customerId})?
-      parseCustomerMasterListBalances(String html, String customerName) {
+  /// Parse Old Balance / Advance / Credit Limit from `/masters/customers`
+  /// HTML table.
+  static ({
+    double? advance,
+    double? oldBalance,
+    int? customerId,
+    double? creditLimit,
+  })? parseCustomerMasterListBalances(String html, String customerName) {
     final want = customerName.trim().toLowerCase();
     if (want.isEmpty) return null;
 
+    final rows = parseCustomerMasterListRows(html);
+    ({
+      double? advance,
+      double? oldBalance,
+      int? customerId,
+      double? creditLimit,
+    })? best;
+    for (final row in rows) {
+      final nameLower = row.name.toLowerCase();
+      if (nameLower.isEmpty) continue;
+      final exact = nameLower == want;
+      final fuzzy = nameLower.contains(want) || want.contains(nameLower);
+      if (!exact && !fuzzy) continue;
+      final hit = (
+        advance: row.advance,
+        oldBalance: row.oldBalance,
+        customerId: row.customerId,
+        creditLimit: row.creditLimit,
+      );
+      if (exact) return hit;
+      best ??= hit;
+    }
+    return best;
+  }
+
+  /// All customer rows from `/masters/customers` HTML (name + balances).
+  static List<
+          ({
+            int? customerId,
+            String name,
+            double? advance,
+            double? oldBalance,
+            double? creditLimit,
+          })>
+      parseCustomerMasterListRows(String html) {
     final headerRe = RegExp(
       r'''<tr\b[^>]*>([\s\S]*?)</tr>''',
       caseSensitive: false,
@@ -2327,10 +2991,27 @@ class FlutterCustomerInvoiceWebApi {
 
     int? oldIdx;
     int? advIdx;
+    int? creditIdx;
     int? nameIdx;
     var headerDone = false;
+    final out =
+        <
+          ({
+            int? customerId,
+            String name,
+            double? advance,
+            double? oldBalance,
+            double? creditLimit,
+          })
+        >[];
 
-    ({double? advance, double? oldBalance, int? customerId})? best;
+    double? parseMoney(String? raw) {
+      if (raw == null || raw.isEmpty) return null;
+      final cleaned =
+          raw.replaceAll(',', '').replaceAll(RegExp(r'[^\d.\-]'), '');
+      if (cleaned.isEmpty) return null;
+      return double.tryParse(cleaned);
+    }
 
     for (final row in headerRe.allMatches(html)) {
       final cells = cellRe
@@ -2362,8 +3043,15 @@ class FlutterCustomerInvoiceWebApi {
             if (oldIdx == null && c.contains('old') && c.contains('balance')) {
               oldIdx = i;
             }
-            if (advIdx == null && c.contains('advance')) {
+            if (advIdx == null &&
+                c.contains('advance') &&
+                !c.contains('credit')) {
               advIdx = i;
+            }
+            if (creditIdx == null &&
+                c.contains('credit') &&
+                c.contains('limit')) {
+              creditIdx = i;
             }
           }
           headerDone = true;
@@ -2374,24 +3062,17 @@ class FlutterCustomerInvoiceWebApi {
       final nameCell = nameIdx != null && nameIdx < cells.length
           ? cells[nameIdx]
           : cells.first;
-      final nameLower = nameCell.toLowerCase();
-      if (nameLower.isEmpty) continue;
-      final exact = nameLower == want;
-      final fuzzy = nameLower.contains(want) || want.contains(nameLower);
-      if (!exact && !fuzzy) continue;
-
-      double? parseMoney(String? raw) {
-        if (raw == null || raw.isEmpty) return null;
-        final cleaned = raw.replaceAll(',', '').replaceAll(RegExp(r'[^\d.\-]'), '');
-        if (cleaned.isEmpty) return null;
-        return double.tryParse(cleaned);
-      }
+      final name = nameCell.trim();
+      if (name.isEmpty) continue;
 
       final old = oldIdx != null && oldIdx < cells.length
           ? parseMoney(cells[oldIdx])
           : null;
       final adv = advIdx != null && advIdx < cells.length
           ? parseMoney(cells[advIdx])
+          : null;
+      final credit = creditIdx != null && creditIdx < cells.length
+          ? parseMoney(cells[creditIdx])
           : null;
 
       int? id;
@@ -2401,11 +3082,158 @@ class FlutterCustomerInvoiceWebApi {
       ).firstMatch(row.group(1) ?? '');
       if (href != null) id = int.tryParse(href.group(1)!);
 
-      final hit = (advance: adv, oldBalance: old, customerId: id);
-      if (exact) return hit;
-      best ??= hit;
+      out.add((
+        customerId: id,
+        name: name,
+        advance: adv,
+        oldBalance: old,
+        creditLimit: credit,
+      ));
     }
-    return best;
+    return out;
+  }
+
+  /// Load pharmacy customers from website Masters → Customers (Laravel path).
+  ///
+  /// Uses `GET /masters/customers?q=` for search (this finds newly added names
+  /// like TEST NAME). Browse mode pages through `?page=` — there are ~87 pages,
+  /// so pass [maxPages] to bound the scrape.
+  static Future<
+          List<
+              ({
+                int? customerId,
+                String name,
+                double? advance,
+                double? oldBalance,
+                double? creditLimit,
+              })>>
+      fetchCustomerMasterDirectory({
+    required String email,
+    required String password,
+    String? apiToken,
+    String? search,
+    int maxPages = 8,
+  }) async {
+    final login = email.trim();
+    final pass = password;
+    if (login.isEmpty || pass.isEmpty) return const [];
+
+    final q = (search ?? '').trim();
+    final base = AppConfig.webViewBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
+    final bearer = (apiToken ?? AuthSessionStore.currentApiToken).trim();
+    final pages = maxPages < 1 ? 1 : maxPages;
+
+    try {
+      final cookies = await _obtainWebsiteCookies(
+        client: client,
+        base: base,
+        email: login,
+        password: pass,
+        bearerToken: bearer,
+      );
+      if (cookies == null) return const [];
+
+      final paths = <String>[];
+      if (q.isNotEmpty) {
+        // Only `q=` filters on this server (`search=` returns the unfiltered list).
+        paths.add('/masters/customers?q=${Uri.encodeQueryComponent(q)}');
+        for (var p = 2; p <= pages; p++) {
+          paths.add(
+            '/masters/customers?q=${Uri.encodeQueryComponent(q)}&page=$p',
+          );
+        }
+      } else {
+        paths.add('/masters/customers');
+        for (var p = 2; p <= pages; p++) {
+          paths.add('/masters/customers?page=$p');
+        }
+      }
+
+      final merged =
+          <
+            String,
+            ({
+              int? customerId,
+              String name,
+              double? advance,
+              double? oldBalance,
+              double? creditLimit,
+            })
+          >{};
+
+      for (final path in paths) {
+        final page = await _request(
+          client,
+          method: 'GET',
+          uri: Uri.parse('$base$path'),
+          cookies: cookies,
+          bearerToken: bearer,
+          followRedirects: false,
+        );
+        final html = await page.transform(utf8.decoder).join();
+        _storeCookies(cookies, page.cookies, page.headers);
+        _cachedWebsiteCookies = Map<String, String>.from(cookies);
+        _cachedWebsiteCookieKey = '$login|${bearer.isNotEmpty}';
+        _cachedWebsiteCookiesAt = DateTime.now();
+        final loc = _locationOf(page, html);
+        if (_isLoginRedirect(page.statusCode, loc, html)) {
+          clearWebsiteSessionCache();
+          continue;
+        }
+        if (page.statusCode >= 400) continue;
+        final rows = parseCustomerMasterListRows(html);
+        if (rows.isEmpty) break;
+        var added = 0;
+        for (final row in rows) {
+          final name = row.name.trim();
+          if (name.isEmpty) continue;
+          // Skip action-column noise.
+          if (name.toLowerCase() == 'edit' ||
+              name.toLowerCase() == 'delete') {
+            continue;
+          }
+          final key = '${row.customerId ?? ''}|${name.toLowerCase()}';
+          if (merged.containsKey(key)) continue;
+          merged[key] = (
+            customerId: row.customerId,
+            name: name,
+            advance: row.advance,
+            oldBalance: row.oldBalance,
+            creditLimit: row.creditLimit,
+          );
+          added++;
+        }
+        // Search usually fits on page 1; stop if a later page adds nothing.
+        if (q.isNotEmpty && path.contains('page=') && added == 0) break;
+        if (q.isEmpty && added == 0) break;
+      }
+
+      final out = merged.values.toList(growable: false);
+      if (kDebugMode) {
+        final sample = out
+            .map((e) => e.name)
+            .where((n) => n.toLowerCase().contains(q.toLowerCase()) || q.isEmpty)
+            .take(6)
+            .join(', ');
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi.fetchCustomerMasterDirectory: '
+          '${out.length} via HTML'
+          '${q.isNotEmpty ? ' q=$q' : ' pages<=$pages'}'
+          '${sample.isEmpty ? '' : ' sample=[$sample]'}',
+        );
+      }
+      return out;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi.fetchCustomerMasterDirectory: $e',
+        );
+      }
+      return const [];
+    } finally {
+      client.close(force: true);
+    }
   }
 
   static Future<bool> _tryJsonHeaderUpdate({
@@ -2635,7 +3463,9 @@ class FlutterCustomerInvoiceWebApi {
       final form = _parseFormFields(pageHtml);
       form['_token'] = formToken;
       // Website edit form uses lines[i][entry_stock_id] + lines[i][qty]
-      // (no lines[i][id]). Match Odoo AML write by updating that qty field.
+      // (no lines[i][id]). Qty inputs are min="0.01" — qty=0 is rejected.
+      // Delete matches the site's js-remove-line: omit the row from the PUT
+      // so Laravel restores stock ("Saving without the deleted line…").
       var resolvedEntryId = entryStockId;
       if (resolvedEntryId == null || resolvedEntryId <= 0) {
         resolvedEntryId = await _entryStockIdForLine(
@@ -2646,14 +3476,30 @@ class FlutterCustomerInvoiceWebApi {
         );
       }
       var qtyApplied = false;
-      if (resolvedEntryId != null && resolvedEntryId > 0) {
+      final removing = quantity <= 0.0001;
+      if (removing) {
+        if (resolvedEntryId != null && resolvedEntryId > 0) {
+          qtyApplied = _stripLineRowsByEntryStock(
+            form,
+            entryStockId: resolvedEntryId,
+          );
+        }
+        if (!qtyApplied) {
+          // Last resort: clear qty/entry fields by line id keys if present.
+          qtyApplied = _applyLineQuantityToForm(
+            form,
+            lineId: lineId,
+            quantityText: '',
+          );
+        }
+      } else if (resolvedEntryId != null && resolvedEntryId > 0) {
         qtyApplied = _applyLineQuantityByEntryStock(
           form,
           entryStockId: resolvedEntryId,
           quantityText: qtyText,
         );
       }
-      if (!qtyApplied) {
+      if (!qtyApplied && !removing) {
         qtyApplied = _applyLineQuantityToForm(
           form,
           lineId: lineId,
@@ -2664,8 +3510,9 @@ class FlutterCustomerInvoiceWebApi {
         debugPrint(
           'FlutterCustomerInvoiceWebApi: line qty form '
           'invoice=$invoiceId line=$lineId entry=$resolvedEntryId '
-          'qty=$qtyText applied=$qtyApplied fields=${form.length} '
-          'referer=$referer',
+          'qty=$qtyText applied=$qtyApplied '
+          '${removing ? 'mode=strip-row ' : ''}'
+          'fields=${form.length} referer=$referer',
         );
       }
 
@@ -2785,20 +3632,15 @@ class FlutterCustomerInvoiceWebApi {
         }
       }
 
-      var confirmed = await _confirmLineQuantity(
-        invoiceId: invoiceId,
-        lineId: lineId,
-        quantity: quantity,
-        entryStockId: resolvedEntryId,
-        sessionId: sessionId,
-        apiToken: apiToken,
-      );
-      if (!confirmed) {
-        confirmed = await _tryFlutterLineQtyApis(
+      // Form PUT is the source of truth. Missing api/flutter/update_* routes
+      // are not probed. After a strip-delete, confirm the entry is gone.
+      var confirmed = false;
+      if (updated && qtyApplied) {
+        confirmed = await _confirmLineQuantity(
           invoiceId: invoiceId,
           lineId: lineId,
           quantity: quantity,
-          entryStockId: resolvedEntryId,
+          entryStockId: removing ? resolvedEntryId : null,
           sessionId: sessionId,
           apiToken: apiToken,
         );
@@ -2807,15 +3649,326 @@ class FlutterCustomerInvoiceWebApi {
         debugPrint(
           'FlutterCustomerInvoiceWebApi: line qty '
           '#$invoiceId/$lineId entry=$resolvedEntryId → $qtyText '
-          'updated=$updated confirmed=$confirmed',
+          'updated=$updated confirmed=$confirmed'
+          '${removing ? ' mode=strip-row' : ''}',
         );
       }
-      // Form POST succeeded and API confirms new qty (by line id or
-      // entry_stock_id) — same outcome as Odoo AML write.
-      return confirmed || (updated && qtyApplied);
+      final ok = removing
+          ? confirmed
+          : (confirmed || (updated && qtyApplied));
+      // Form rows changed — drop stale edit HTML so header Save cannot
+      // revive the previous batch / qty / entry_stock_id.
+      if (ok) invalidateInvoiceEditFormCache(invoiceId: invoiceId);
+      return ok;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('FlutterCustomerInvoiceWebApi.updateInvoiceLineQuantity: $e');
+      }
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Create an empty customer-invoice draft via the website.
+  ///
+  /// `GET /customer-invoices/create` allocates a number and redirects to
+  /// `/customer-invoices/{id}/edit`. Used when Odoo RPC is off and Save has
+  /// only a local preview number (so Path C can append stock lines).
+  static Future<InvoiceDraftResult?> createEmptyInvoiceViaWebsite({
+    required String email,
+    required String password,
+    String? preferredInvoiceNumber,
+    String? apiToken,
+  }) async {
+    final login = email.trim();
+    final pass = password;
+    if (login.isEmpty || pass.isEmpty) return null;
+
+    final base = AppConfig.webViewBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
+    final bearer = (apiToken ?? AuthSessionStore.currentApiToken).trim();
+
+    try {
+      final cookies = await _obtainWebsiteCookies(
+        client: client,
+        base: base,
+        email: login,
+        password: pass,
+        bearerToken: bearer,
+      );
+      if (cookies == null || cookies.isEmpty) return null;
+
+      var location = '';
+      String? html;
+      // Follow a short redirect chain without auto-follow (so we keep cookies).
+      var nextUri = Uri.parse('$base/customer-invoices/create');
+      for (var hop = 0; hop < 6; hop++) {
+        final res = await _request(
+          client,
+          method: 'GET',
+          uri: nextUri,
+          cookies: cookies,
+          bearerToken: bearer,
+          followRedirects: false,
+        );
+        html = await res.transform(utf8.decoder).join();
+        _storeCookies(cookies, res.cookies, res.headers);
+        final loc = _locationOf(res, html);
+        if (_isLoginRedirect(res.statusCode, loc, html)) return null;
+        if (loc != null && loc.isNotEmpty) {
+          location = loc;
+          nextUri = loc.startsWith('http')
+              ? Uri.parse(loc)
+              : Uri.parse(
+                  '$base${loc.startsWith('/') ? '' : '/'}$loc',
+                );
+          // Stop once we land on an edit/show URL with an id.
+          if (RegExp(r'/customer-invoices/(\d+)').hasMatch(nextUri.path)) {
+            if (res.statusCode >= 300 && res.statusCode < 400) {
+              final land = await _request(
+                client,
+                method: 'GET',
+                uri: nextUri,
+                cookies: cookies,
+                bearerToken: bearer,
+                followRedirects: false,
+              );
+              html = await land.transform(utf8.decoder).join();
+              _storeCookies(cookies, land.cookies, land.headers);
+            }
+            break;
+          }
+          continue;
+        }
+        break;
+      }
+
+      final pathForId = nextUri.path.isNotEmpty
+          ? nextUri.path
+          : location;
+      final idMatch =
+          RegExp(r'/customer-invoices/(\d+)').firstMatch(pathForId);
+      final id = int.tryParse(idMatch?.group(1) ?? '') ?? 0;
+      if (id <= 0) {
+        if (kDebugMode) {
+          debugPrint(
+            'FlutterCustomerInvoiceWebApi.createEmptyInvoiceViaWebsite: '
+            'no id from $pathForId',
+          );
+        }
+        return null;
+      }
+
+      var number = (preferredInvoiceNumber ?? '').trim();
+      final page = html ?? '';
+      if (number.isEmpty && page.isNotEmpty) {
+        final nameMatch = RegExp(
+          r'(R\d{3,5}|\d{3,5}/\d{4}-\d{2})',
+        ).firstMatch(page);
+        if (nameMatch != null) number = nameMatch.group(1)!;
+      }
+      if (number.isEmpty) number = 'INV-$id';
+
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi: website draft #$id $number',
+        );
+      }
+      return InvoiceDraftResult(invoiceId: id, invoiceNumber: number);
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi.createEmptyInvoiceViaWebsite: $e',
+        );
+      }
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Append a stock line on the Laravel edit form when `add_to_invoice`
+  /// has no barcode (manual Add-a-line pick).
+  static Future<bool> addStockLineViaWebsiteForm({
+    required int invoiceId,
+    required int entryStockId,
+    required double quantity,
+    required String email,
+    required String password,
+    double? mrp,
+    double? taxPercent,
+    String? sessionId,
+    String? apiToken,
+  }) async {
+    if (invoiceId <= 0 || entryStockId <= 0 || quantity <= 0) return false;
+    final login = email.trim();
+    final pass = password;
+    if (login.isEmpty || pass.isEmpty) return false;
+
+    final qtyText = quantity == quantity.roundToDouble()
+        ? quantity.toInt().toString()
+        : quantity.toString();
+    final base = AppConfig.webViewBaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 25);
+    final bearer = (apiToken ?? AuthSessionStore.currentApiToken).trim();
+
+    try {
+      final cookies = await _obtainWebsiteCookies(
+        client: client,
+        base: base,
+        email: login,
+        password: pass,
+        bearerToken: bearer,
+      );
+      if (cookies == null || cookies.isEmpty) return false;
+
+      String? pageHtml;
+      var referer = '$base/customer-invoices/$invoiceId/edit';
+      for (final path in [
+        '/customer-invoices/$invoiceId/edit',
+        '/customer-invoices/$invoiceId',
+      ]) {
+        final page = await _request(
+          client,
+          method: 'GET',
+          uri: Uri.parse('$base$path'),
+          cookies: cookies,
+          bearerToken: bearer,
+          followRedirects: false,
+        );
+        final html = await page.transform(utf8.decoder).join();
+        _storeCookies(cookies, page.cookies, page.headers);
+        final loc = _locationOf(page, html);
+        if (_isLoginRedirect(page.statusCode, loc, html)) return false;
+        if (page.statusCode >= 400) continue;
+        pageHtml = html;
+        referer = '$base$path';
+        final probe = _parseFormFields(html);
+        final hasLines = probe.keys.any(
+          (k) => k.toLowerCase().contains('lines['),
+        );
+        if (hasLines) break;
+      }
+      if (pageHtml == null) return false;
+
+      final formToken =
+          _extractCsrf(pageHtml) ?? _extractMetaCsrf(pageHtml);
+      final headerToken = _xsrfFromCookies(cookies) ?? formToken;
+      if (formToken == null || formToken.isEmpty) return false;
+
+      final form = _parseFormFields(pageHtml);
+      form['_token'] = formToken;
+
+      final entryRe = RegExp(r'^lines\[(\d+)\]\[entry_stock_id\]$');
+      var maxIdx = -1;
+      int? emptyIdx;
+      for (final key in form.keys) {
+        final m = entryRe.firstMatch(key);
+        if (m == null) continue;
+        final idx = int.tryParse(m.group(1) ?? '') ?? -1;
+        if (idx > maxIdx) maxIdx = idx;
+        final val = (form[key] ?? '').trim();
+        if (val.isEmpty || val == '0') {
+          emptyIdx ??= idx;
+        }
+      }
+      final targetIdx = emptyIdx ?? (maxIdx + 1);
+      if (targetIdx < 0) return false;
+
+      form['lines[$targetIdx][entry_stock_id]'] = '$entryStockId';
+      form['lines[$targetIdx][qty]'] = qtyText;
+      form['lines[$targetIdx][quantity]'] = qtyText;
+      if (mrp != null && mrp > 0) {
+        final mrpText = mrp == mrp.roundToDouble()
+            ? mrp.toInt().toString()
+            : mrp.toStringAsFixed(2);
+        form['lines[$targetIdx][mrp]'] = mrpText;
+        form['lines[$targetIdx][price_unit]'] = mrpText;
+        form['lines[$targetIdx][unit_price]'] = mrpText;
+      }
+      if (taxPercent != null && taxPercent >= 0) {
+        final taxText = taxPercent == taxPercent.roundToDouble()
+            ? taxPercent.toInt().toString()
+            : taxPercent.toStringAsFixed(2);
+        form['lines[$targetIdx][tax]'] = taxText;
+        form['lines[$targetIdx][tax_percent]'] = taxText;
+        form['lines[$targetIdx][gst]'] = taxText;
+        form['lines[$targetIdx][gst_percent]'] = taxText;
+      }
+
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi: add stock line form '
+          'invoice=$invoiceId entry=$entryStockId idx=$targetIdx qty=$qtyText',
+        );
+      }
+
+      var updated = false;
+      for (final method in const ['PUT', 'PATCH']) {
+        final res = await _request(
+          client,
+          method: method,
+          uri: Uri.parse('$base/customer-invoices/$invoiceId'),
+          cookies: cookies,
+          form: form,
+          xsrfToken: headerToken,
+          bearerToken: bearer,
+          followRedirects: false,
+          referer: referer,
+        );
+        final body = await res.transform(utf8.decoder).join();
+        _storeCookies(cookies, res.cookies, res.headers);
+        final loc = _locationOf(res, body);
+        if (_isLoginRedirect(res.statusCode, loc, body)) continue;
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        final postForm = Map<String, String>.from(form)..['_method'] = 'PUT';
+        final res = await _request(
+          client,
+          method: 'POST',
+          uri: Uri.parse('$base/customer-invoices/$invoiceId'),
+          cookies: cookies,
+          form: postForm,
+          xsrfToken: headerToken,
+          bearerToken: bearer,
+          followRedirects: false,
+          referer: referer,
+        );
+        final body = await res.transform(utf8.decoder).join();
+        _storeCookies(cookies, res.cookies, res.headers);
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          updated = true;
+        }
+      }
+
+      if (!updated) return false;
+
+      final confirmed = await _confirmLineQuantity(
+        invoiceId: invoiceId,
+        lineId: 0,
+        quantity: quantity,
+        entryStockId: entryStockId,
+        sessionId: sessionId,
+        apiToken: apiToken,
+      );
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi: add stock line '
+          '#$invoiceId entry=$entryStockId confirmed=$confirmed',
+        );
+      }
+      return confirmed || updated;
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint(
+          'FlutterCustomerInvoiceWebApi.addStockLineViaWebsiteForm: $e',
+        );
       }
       return false;
     } finally {
@@ -2925,6 +4078,21 @@ class FlutterCustomerInvoiceWebApi {
       }
     }
     return false;
+  }
+
+  /// Prefer the main `#invoice-form` slice so header Save does not regex-parse
+  /// the entire multi-MB edit page (modals + scripts after the form).
+  static String _invoiceFormHtmlSlice(String html) {
+    final idIdx = html.indexOf('id="invoice-form"');
+    if (idIdx < 0) return html;
+    final formStart = html.lastIndexOf('<form', idIdx);
+    if (formStart < 0) return html;
+    final holdIdx = html.indexOf('id="hold-password-form"', formStart);
+    final formEnd = holdIdx > formStart
+        ? html.lastIndexOf('</form>', holdIdx)
+        : html.indexOf('</form>', formStart);
+    if (formEnd <= formStart) return html;
+    return html.substring(formStart, formEnd + '</form>'.length);
   }
 
   static Map<String, String> _parseFormFields(String html) {
@@ -3139,39 +4307,79 @@ class FlutterCustomerInvoiceWebApi {
     return false;
   }
 
-  /// Set qty=0 on every form row that already has a non-empty entry_stock_id.
+  /// Drop every stocked line row from the form (website delete-all / discard).
+  /// Qty=0 is invalid on this form (`min="0.01"`); omitting rows restores stock.
   static bool _zeroExistingLineQtys(Map<String, String> form) {
-    var changed = false;
     final entryRe = RegExp(
       r'^lines\[(\d+)\]\[entry_stock_id\]$',
       caseSensitive: false,
     );
+    final idxs = <String>[];
     for (final e in form.entries.toList(growable: false)) {
       final m = entryRe.firstMatch(e.key);
       if (m == null) continue;
       final entryVal = e.value.trim();
       if (entryVal.isEmpty || entryVal == '0') continue;
-      final idx = m.group(1)!;
-      form['lines[$idx][qty]'] = '0';
-      if (form.containsKey('lines[$idx][quantity]')) {
-        form['lines[$idx][quantity]'] = '0';
-      }
-      if (form.containsKey('lines[$idx][product_uom_qty]')) {
-        form['lines[$idx][product_uom_qty]'] = '0';
-      }
-      changed = true;
+      idxs.add(m.group(1)!);
     }
-    return changed;
+    if (idxs.isEmpty) return false;
+    for (final idx in idxs) {
+      _stripFormLineIndex(form, idx);
+    }
+    return true;
+  }
+
+  /// Remove all `lines[i][…]` keys for form rows with [entryStockId].
+  /// Same as the website's `js-remove-line` + save.
+  static bool _stripLineRowsByEntryStock(
+    Map<String, String> form, {
+    required int entryStockId,
+  }) {
+    if (entryStockId <= 0) return false;
+    final idStr = '$entryStockId';
+    final entryRe = RegExp(
+      r'^lines\[(\d+)\]\[entry_stock_id\]$',
+      caseSensitive: false,
+    );
+    final idxs = <String>[];
+    for (final e in form.entries.toList(growable: false)) {
+      final m = entryRe.firstMatch(e.key);
+      if (m == null) continue;
+      if (e.value.trim() != idStr) continue;
+      idxs.add(m.group(1)!);
+    }
+    if (idxs.isEmpty) return false;
+    for (final idx in idxs) {
+      _stripFormLineIndex(form, idx);
+    }
+    return true;
+  }
+
+  static void _stripFormLineIndex(Map<String, String> form, String idx) {
+    final prefix = 'lines[$idx][';
+    for (final key in form.keys.toList(growable: false)) {
+      if (key.startsWith(prefix)) {
+        form.remove(key);
+      }
+    }
   }
 
   /// Website form rows are keyed by entry_stock_id (not line id).
+  ///
+  /// Qty > 0 → first matching row only; extra same-entry rows are stripped.
+  /// Qty 0 / empty → use [_stripLineRowsByEntryStock] instead (not this).
   static bool _applyLineQuantityByEntryStock(
     Map<String, String> form, {
     required int entryStockId,
     required String quantityText,
   }) {
     final idStr = '$entryStockId';
+    final trimmed = quantityText.trim();
+    if (trimmed.isEmpty || trimmed == '0') {
+      return _stripLineRowsByEntryStock(form, entryStockId: entryStockId);
+    }
     var changed = false;
+    var primaryDone = false;
     final entryRe = RegExp(
       r'^lines\[(\d+)\]\[entry_stock_id\]$',
       caseSensitive: false,
@@ -3181,11 +4389,17 @@ class FlutterCustomerInvoiceWebApi {
       if (m == null) continue;
       if (e.value.trim() != idStr) continue;
       final idx = m.group(1)!;
-      form['lines[$idx][qty]'] = quantityText;
+      if (primaryDone) {
+        _stripFormLineIndex(form, idx);
+        changed = true;
+        continue;
+      }
+      primaryDone = true;
+      form['lines[$idx][qty]'] = trimmed;
       for (final suffix in const ['quantity', 'product_uom_qty']) {
         final qKey = 'lines[$idx][$suffix]';
         if (form.containsKey(qKey)) {
-          form[qKey] = quantityText;
+          form[qKey] = trimmed;
         }
       }
       changed = true;
@@ -3193,7 +4407,10 @@ class FlutterCustomerInvoiceWebApi {
     return changed;
   }
 
-  /// Try Flutter JSON APIs that may set a line quantity / restore stock.
+  /// Former probes for `api/flutter/update_*_line` / `remove_from_invoice`.
+  /// Those routes are not registered on this Laravel host ("could not be
+  /// found") — calling them only delayed Save. Qty changes go through the
+  /// website edit form PUT instead.
   static Future<bool> _tryFlutterLineQtyApis({
     required int invoiceId,
     required int lineId,
@@ -3202,64 +4419,6 @@ class FlutterCustomerInvoiceWebApi {
     String? sessionId,
     String? apiToken,
   }) async {
-    final sid = (sessionId ?? '').trim();
-    final token = (apiToken ?? AuthSessionStore.currentApiToken).trim();
-    if (sid.isEmpty && token.isEmpty) return false;
-    const paths = <String>[
-      'api/flutter/update_invoice_line',
-      'api/flutter/update_customer_invoice_line',
-      'api/flutter/set_invoice_line_qty',
-      'api/flutter/update_invoice_line_qty',
-      'api/flutter/remove_from_invoice',
-    ];
-    final qtyValue =
-        quantity == quantity.roundToDouble() ? quantity.toInt() : quantity;
-    final api = WebApiImpl();
-    for (final path in paths) {
-      try {
-        final response = await api.fetchInvoiceList(
-          endpointPath: path,
-          sessionId: sid.isNotEmpty ? sid : token,
-          userDetails: {
-            'jsonrpc': '2.0',
-            'method': 'call',
-            'params': {
-              'invoice_id': invoiceId,
-              'id': invoiceId,
-              'line_id': lineId,
-              'quantity': qtyValue,
-              'qty': qtyValue,
-              if (entryStockId != null && entryStockId > 0)
-                'entry_stock_id': entryStockId,
-            },
-            'invoice_id': invoiceId,
-            'id': invoiceId,
-            'line_id': lineId,
-            'quantity': qtyValue,
-            'qty': qtyValue,
-            if (entryStockId != null && entryStockId > 0)
-              'entry_stock_id': entryStockId,
-          },
-          logResponseBody: kDebugMode,
-        );
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          continue;
-        }
-        final confirmed = await _confirmLineQuantity(
-          invoiceId: invoiceId,
-          lineId: lineId,
-          quantity: quantity,
-          entryStockId: entryStockId,
-          sessionId: sessionId,
-          apiToken: apiToken,
-        );
-        if (confirmed) return true;
-      } catch (e) {
-        if (kDebugMode) {
-          debugPrint('FlutterCustomerInvoiceWebApi: $path line qty: $e');
-        }
-      }
-    }
     return false;
   }
 

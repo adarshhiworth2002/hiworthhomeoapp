@@ -32,12 +32,13 @@ class _ChequeClearancePageState extends State<ChequeClearancePage>
     _viewModel = ChequeClearanceViewModel();
     _searchController = TextEditingController();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await _viewModel.fetch(context);
-      if (!mounted) return;
-      await _viewModel.fetch(context, forceRefresh: true, silent: true);
+      // One forced pull — payment-list path is fast enough without a double fetch.
+      await _viewModel.fetch(context, forceRefresh: true);
     });
     startLiveRefresh(
       () => _viewModel.fetch(context, forceRefresh: true, silent: true),
+      interval: const Duration(seconds: 3),
+      immediate: false,
     );
   }
 

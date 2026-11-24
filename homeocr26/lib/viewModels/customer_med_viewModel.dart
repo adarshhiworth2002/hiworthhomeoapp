@@ -44,6 +44,7 @@ class CustomerMedViewmodel extends ChangeNotifier {
   String? labelMedicine;
   String? labelPotency;
   String? labelPacking;
+  String? labelBatch;
 
   /// From the last successful add_to_invoice (draft `name` is often `/`).
   int? lastAddedInvoiceId;
@@ -121,6 +122,7 @@ class CustomerMedViewmodel extends ChangeNotifier {
     labelMedicine = null;
     labelPotency = null;
     labelPacking = null;
+    labelBatch = null;
     notifyListeners();
   }
 
@@ -148,12 +150,32 @@ class CustomerMedViewmodel extends ChangeNotifier {
     );
   }
 
-  StockItemModel? get selectedLabelStock => LabelStockService.resolveSelection(
-        labelStockPool,
-        medicine: labelMedicine,
-        potency: labelPotency,
-        packing: labelPacking,
-      );
+  List<String> get labelBatchOptions {
+    final med = labelMedicine;
+    if (med == null || med.trim().isEmpty) return const [];
+    return LabelStockService.batchesFor(
+      labelStockPool,
+      med,
+      potency: labelPotency,
+      packing: labelPacking,
+    );
+  }
+
+  StockItemModel? get selectedLabelStock {
+    // Multiple batches → require an explicit batch so Available Stock / add
+    // bind to the correct entry_stock row.
+    final batches = labelBatchOptions;
+    if (batches.length > 1 && (labelBatch ?? '').trim().isEmpty) {
+      return null;
+    }
+    return LabelStockService.resolveSelection(
+      labelStockPool,
+      medicine: labelMedicine,
+      potency: labelPotency,
+      packing: labelPacking,
+      batch: labelBatch,
+    );
+  }
 
   QrData qrDataFromLabelStock(StockItemModel stock) {
     return QrData(
@@ -272,6 +294,27 @@ class CustomerMedViewmodel extends ChangeNotifier {
             ? best.packing
             : null;
       }
+
+      final batchOptions = LabelStockService.batchesFor(
+        labelStockPool,
+        labelMedicine!,
+        potency: labelPotency,
+        packing: labelPacking,
+      );
+      final bestBatch = best.batch?.trim();
+      if (bestBatch != null &&
+          bestBatch.isNotEmpty &&
+          batchOptions.any(
+            (b) => b.toLowerCase() == bestBatch.toLowerCase(),
+          )) {
+        labelBatch = batchOptions.firstWhere(
+          (b) => b.toLowerCase() == bestBatch.toLowerCase(),
+        );
+      } else if (batchOptions.length == 1) {
+        labelBatch = batchOptions.first;
+      } else {
+        labelBatch = null;
+      }
     } catch (e, s) {
       if (kDebugMode) debugPrint('applyLabelOcrText: $e\n$s');
       labelOcrError = 'Failed to read label. Please try again.';
@@ -285,6 +328,7 @@ class CustomerMedViewmodel extends ChangeNotifier {
     labelMedicine = medicine;
     labelPotency = null;
     labelPacking = null;
+    labelBatch = null;
 
     if (medicine != null && medicine.trim().isNotEmpty) {
       final loginModel = Provider.of<LoginViewmodel>(context, listen: false);
@@ -305,6 +349,11 @@ class CustomerMedViewmodel extends ChangeNotifier {
       if (packingOptions.length == 1) {
         labelPacking = packingOptions.first;
       }
+
+      final batchOptions = labelBatchOptions;
+      if (batchOptions.length == 1) {
+        labelBatch = batchOptions.first;
+      }
     }
 
     notifyListeners();
@@ -321,11 +370,34 @@ class CustomerMedViewmodel extends ChangeNotifier {
         )) {
       labelPacking = null;
     }
+    final batchOptions = labelBatchOptions;
+    if (batchOptions.length == 1) {
+      labelBatch = batchOptions.first;
+    } else if (labelBatch != null &&
+        !batchOptions.any(
+          (b) => b.toLowerCase() == labelBatch!.toLowerCase(),
+        )) {
+      labelBatch = null;
+    }
     notifyListeners();
   }
 
   void setLabelPacking(String? packing) {
     labelPacking = packing;
+    final batchOptions = labelBatchOptions;
+    if (batchOptions.length == 1) {
+      labelBatch = batchOptions.first;
+    } else if (labelBatch != null &&
+        !batchOptions.any(
+          (b) => b.toLowerCase() == labelBatch!.toLowerCase(),
+        )) {
+      labelBatch = null;
+    }
+    notifyListeners();
+  }
+
+  void setLabelBatch(String? batch) {
+    labelBatch = batch;
     notifyListeners();
   }
 

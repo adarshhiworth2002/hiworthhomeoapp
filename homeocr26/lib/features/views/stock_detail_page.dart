@@ -4,7 +4,9 @@ import 'package:provider/provider.dart';
 import '../../models/stock_item_model.dart';
 import '../../viewModels/login_viewmodel.dart';
 import '../../viewModels/stock_viewmodel.dart';
+import '../services/appConfig.dart';
 import '../services/calendar_date.dart';
+import '../services/flutter_stock_web_api.dart';
 import '../services/odoo_rpc_helper.dart';
 import '../services/stock_date_parser.dart';
 import '../widgets/app_responsive.dart';
@@ -12,7 +14,7 @@ import '../widgets/master_name_pick_sheet.dart';
 import '../widgets/system_safe.dart';
 import '../theme.dart';
 
-/// Full stock record detail with optional edit → Odoo `entry.stock` write.
+/// Full stock record detail with optional edit → Laravel website stock forms.
 class StockDetailPage extends StatefulWidget {
   const StockDetailPage({
     super.key,
@@ -90,15 +92,24 @@ class _StockDetailPageState extends State<StockDetailPage> {
   }
 
   Future<void> _loadNextStockId() async {
-    final sid = await _odooSessionId();
-    if (sid == null || !mounted) return;
-    final nextId = await OdooRpcHelper.nextStockDisplayId(sid);
-    if (!mounted) return;
-    setState(() {
-      _item = StockItemModel(
-        stockDisplayId: nextId,
-        stockDate: CalendarDate.ymd(),
-      );
+    if (!AppConfig.odooRpcEnabled) {
+      if (!mounted) return;
+      setState(() {
+        _item = StockItemModel(stockDate: CalendarDate.ymd());
+      });
+      return;
+    }
+    await OdooRpcHelper.withStockRpc(() async {
+      final sid = await _odooSessionId();
+      if (sid == null || !mounted) return;
+      final nextId = await OdooRpcHelper.nextStockDisplayId(sid);
+      if (!mounted) return;
+      setState(() {
+        _item = StockItemModel(
+          stockDisplayId: nextId,
+          stockDate: CalendarDate.ymd(),
+        );
+      });
     });
   }
 
@@ -176,35 +187,62 @@ class _StockDetailPageState extends State<StockDetailPage> {
   }
 
   Future<void> _loadMasters() async {
-    final sid = await _odooSessionId();
-    if (sid == null || !mounted) return;
     setState(() => _loadingMasters = true);
     try {
       // Seed immediately from durable catalogs + current list cache.
       _mergeNamesFromStockCache();
 
-      final results = await Future.wait([
-        OdooRpcHelper.searchMedicineNames(sid),
-        OdooRpcHelper.searchPotencyNames(sid),
-        OdooRpcHelper.searchPackingNames(sid),
-        OdooRpcHelper.searchCompanyNames(sid),
-        OdooRpcHelper.searchGroupNames(sid),
-        OdooRpcHelper.searchRackNames(sid),
-        // Newest stock rows (TEST*, etc.) — list cache often only holds oldest window.
-        OdooRpcHelper.searchStockMedicineNames(sid, '', limit: 150),
-      ]);
-      if (!mounted) return;
-      setState(() {
-        _mergeNames(_medicines, results[0]);
-        _mergeNames(_potencies, results[1]);
-        _mergeNames(_packings, results[2]);
-        _mergeNames(_companies, results[3]);
-        _mergeNames(_groups, results[4]);
-        _mergeNames(_racks, results[5]);
-        _mergeNames(_medicines, results[6]);
-        _mergeNamesFromStockCache();
+      if (!AppConfig.odooRpcEnabled) {
+        final login = context.read<LoginViewmodel>();
+        final email = (login.loginEmail ?? '').trim();
+        final pass = login.loginPassword ?? '';
+        if (email.isEmpty || pass.isEmpty) return;
+        final masters = await FlutterStockWebApi.loadMasterNames(
+          email: email,
+          password: pass,
+          apiToken: login.sessionId,
+        );
+        if (!mounted) return;
+        setState(() {
+          _mergeNames(_medicines, masters['medicines'] ?? const []);
+          _mergeNames(_potencies, masters['potencies'] ?? const []);
+          _mergeNames(_packings, masters['packings'] ?? const []);
+          _mergeNames(_companies, masters['companies'] ?? const []);
+          _mergeNames(_groups, masters['groups'] ?? const []);
+          _mergeNames(_racks, masters['racks'] ?? const []);
+          _mergeNamesFromStockCache();
+        });
+        StockViewModel.rememberMedicineNames(masters['medicines'] ?? const []);
+        return;
+      }
+
+      await OdooRpcHelper.withStockRpc(() async {
+        final sid = await _odooSessionId();
+        if (sid == null || !mounted) return;
+
+        final results = await Future.wait([
+          OdooRpcHelper.searchMedicineNames(sid),
+          OdooRpcHelper.searchPotencyNames(sid),
+          OdooRpcHelper.searchPackingNames(sid),
+          OdooRpcHelper.searchCompanyNames(sid),
+          OdooRpcHelper.searchGroupNames(sid),
+          OdooRpcHelper.searchRackNames(sid),
+          // Newest stock rows (TEST*, etc.) — list cache often only holds oldest window.
+          OdooRpcHelper.searchStockMedicineNames(sid, '', limit: 150),
+        ]);
+        if (!mounted) return;
+        setState(() {
+          _mergeNames(_medicines, results[0]);
+          _mergeNames(_potencies, results[1]);
+          _mergeNames(_packings, results[2]);
+          _mergeNames(_companies, results[3]);
+          _mergeNames(_groups, results[4]);
+          _mergeNames(_racks, results[5]);
+          _mergeNames(_medicines, results[6]);
+          _mergeNamesFromStockCache();
+        });
+        StockViewModel.rememberMedicineNames(results[6]);
       });
-      StockViewModel.rememberMedicineNames(results[6]);
     } finally {
       if (mounted) setState(() => _loadingMasters = false);
     }
@@ -241,23 +279,49 @@ class _StockDetailPageState extends State<StockDetailPage> {
   }
 
   Future<List<String>> _searchMedicineRemote(String query) async {
-    final sid = await _odooSessionId();
-    if (sid == null) return const [];
     final q = query.trim();
     if (q.isEmpty) return const [];
-    final results = await Future.wait([
-      OdooRpcHelper.searchMedicineNamesContaining(sid, q),
-      OdooRpcHelper.searchStockMedicineNames(sid, q),
-    ]);
-    final seen = <String>{};
-    final out = <String>[];
-    for (final name in [...results[0], ...results[1]]) {
-      final t = name.trim();
-      if (t.isEmpty) continue;
-      if (seen.add(t.toLowerCase())) out.add(t);
+    if (!AppConfig.odooRpcEnabled) {
+      final lower = q.toLowerCase();
+      final pool = <String>[
+        ..._medicines,
+        ...StockViewModel.knownMedicineNames,
+      ];
+      final out = <String>[];
+      final seen = <String>{};
+      for (final name in pool) {
+        final t = name.trim();
+        if (t.isEmpty) continue;
+        if (!t.toLowerCase().contains(lower)) continue;
+        if (seen.add(t.toLowerCase())) out.add(t);
+      }
+      out.sort((a, b) {
+        final al = a.toLowerCase();
+        final bl = b.toLowerCase();
+        final as = al.startsWith(lower);
+        final bs = bl.startsWith(lower);
+        if (as != bs) return as ? -1 : 1;
+        return al.compareTo(bl);
+      });
+      return out;
     }
-    StockViewModel.rememberMedicineNames(out);
-    return out;
+    return OdooRpcHelper.withStockRpc(() async {
+      final sid = await _odooSessionId();
+      if (sid == null) return const <String>[];
+      final results = await Future.wait([
+        OdooRpcHelper.searchMedicineNamesContaining(sid, q),
+        OdooRpcHelper.searchStockMedicineNames(sid, q),
+      ]);
+      final seen = <String>{};
+      final out = <String>[];
+      for (final name in [...results[0], ...results[1]]) {
+        final t = name.trim();
+        if (t.isEmpty) continue;
+        if (seen.add(t.toLowerCase())) out.add(t);
+      }
+      StockViewModel.rememberMedicineNames(out);
+      return out;
+    });
   }
 
   Future<void> _pickMaster({
@@ -323,16 +387,11 @@ class _StockDetailPageState extends State<StockDetailPage> {
   }
 
   Future<void> _save() async {
-    if (!_commitDate(_mfdCtrl, 'Mfd date') ||
-        !_commitDate(_expCtrl, 'Expiry date')) {
-      return;
-    }
-
-    final sid = await _odooSessionId();
-    if (sid == null) {
-      _toast('Session expired. Please log in again.');
-      return;
-    }
+    final mfdRaw = _mfdCtrl.text.trim();
+    final expRaw = _expCtrl.text.trim();
+    // MFD optional on website edit; EXP recommended. Only validate when typed.
+    if (mfdRaw.isNotEmpty && !_commitDate(_mfdCtrl, 'Mfd date')) return;
+    if (expRaw.isNotEmpty && !_commitDate(_expCtrl, 'Expiry date')) return;
 
     final medicine = _medicineCtrl.text.trim();
     if (medicine.isEmpty) {
@@ -345,14 +404,69 @@ class _StockDetailPageState extends State<StockDetailPage> {
 
     setState(() => _saving = true);
     try {
-      StockItemModel? saved;
       final itemQty = _parseNum(_itemQtyCtrl.text);
       // Add: stock mirrors item qty. Edit: use the Stock field value.
       final stockQty =
           widget.isNew ? itemQty : _parseNum(_stockCtrl.text) ?? itemQty;
-      if (widget.isNew) {
-        saved = await OdooRpcHelper.createEntryStock(
+
+      if (!AppConfig.odooRpcEnabled) {
+        await _saveViaWebsite(
+          medicine: medicine,
+          mfdApi: mfdApi,
+          expApi: expApi,
+          itemQty: itemQty,
+          stockQty: stockQty,
+        );
+        return;
+      }
+
+      await OdooRpcHelper.withStockRpc(() async {
+        final sid = await _odooSessionId();
+        if (sid == null) {
+          _toast('Session expired. Please log in again.');
+          return;
+        }
+
+        StockItemModel? saved;
+        if (widget.isNew) {
+          saved = await OdooRpcHelper.createEntryStock(
+            sid,
+            medicine: medicine,
+            potency: _potencyCtrl.text,
+            packing: _packingCtrl.text,
+            company: _companyCtrl.text,
+            group: _groupCtrl.text,
+            batch: _batchCtrl.text,
+            mfd: mfdApi,
+            exp: expApi,
+            rack: _rackCtrl.text,
+            hsn: _hsnCtrl.text,
+            itemQty: itemQty,
+            stock: stockQty,
+            mrp: _parseNum(_mrpCtrl.text),
+            gst: _parseNum(_gstCtrl.text),
+          );
+          if (!mounted) return;
+          if (saved == null) {
+            _toast('Could not create stock on server.');
+            return;
+          }
+          _toast(
+            'Stock created (No. ${saved.stockDisplayId ?? saved.entryStockId}).',
+          );
+          Navigator.of(context).pop(saved);
+          return;
+        }
+
+        final entryId = _item.entryStockId;
+        if (entryId == null || entryId <= 0) {
+          _toast('Cannot edit: stock row id missing on server.');
+          return;
+        }
+
+        final ok = await OdooRpcHelper.updateEntryStock(
           sid,
+          entryStockId: entryId,
           medicine: medicine,
           potency: _potencyCtrl.text,
           packing: _packingCtrl.text,
@@ -366,27 +480,68 @@ class _StockDetailPageState extends State<StockDetailPage> {
           itemQty: itemQty,
           stock: stockQty,
           mrp: _parseNum(_mrpCtrl.text),
+          holdQty: _parseNum(_holdQtyCtrl.text),
           gst: _parseNum(_gstCtrl.text),
         );
         if (!mounted) return;
-        if (saved == null) {
-          _toast('Could not create stock on server.');
+        if (!ok) {
+          _toast('Could not save changes on server.');
           return;
         }
-        _toast('Stock created (ID ${saved.stockDisplayId ?? saved.entryStockId}).');
+
+        saved = StockItemModel(
+          stockDisplayId: _item.stockDisplayId,
+          entryStockId: _item.entryStockId,
+          qrToken: _item.qrToken,
+          stockDate: _item.stockDate,
+          medicine: medicine,
+          potency: _emptyToNull(_potencyCtrl.text),
+          packing: _emptyToNull(_packingCtrl.text),
+          company: _emptyToNull(_companyCtrl.text),
+          group: _emptyToNull(_groupCtrl.text),
+          itemQty: itemQty,
+          stock: stockQty,
+          mrp: _parseNum(_mrpCtrl.text),
+          batch: _emptyToNull(_batchCtrl.text),
+          mfd: _emptyToNull(_mfdCtrl.text),
+          exp: _emptyToNull(_expCtrl.text),
+          expSortRaw: _item.expSortRaw,
+          mfdSortRaw: _item.mfdSortRaw,
+          rack: _emptyToNull(_rackCtrl.text),
+          hsn: _emptyToNull(_hsnCtrl.text),
+          gst: _parseNum(_gstCtrl.text),
+          holdQty: _parseNum(_holdQtyCtrl.text),
+          availableStock: stockQty,
+          expiryColorState: _item.expiryColorState,
+        );
+        _toast('Stock updated.');
         Navigator.of(context).pop(saved);
-        return;
-      }
+      });
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
 
-      final entryId = _item.entryStockId;
-      if (entryId == null || entryId <= 0) {
-        _toast('Cannot edit: stock row id missing on server.');
-        return;
-      }
+  Future<void> _saveViaWebsite({
+    required String medicine,
+    required String? mfdApi,
+    required String? expApi,
+    required double? itemQty,
+    required double? stockQty,
+  }) async {
+    final login = context.read<LoginViewmodel>();
+    final email = (login.loginEmail ?? '').trim();
+    final pass = login.loginPassword ?? '';
+    if (email.isEmpty || pass.isEmpty) {
+      _toast('Session expired. Please log in again.');
+      return;
+    }
 
-      final ok = await OdooRpcHelper.updateEntryStock(
-        sid,
-        entryStockId: entryId,
+    if (widget.isNew) {
+      final saved = await FlutterStockWebApi.createEntry(
+        email: email,
+        password: pass,
+        apiToken: login.sessionId,
         medicine: medicine,
         potency: _potencyCtrl.text,
         packing: _packingCtrl.text,
@@ -397,48 +552,88 @@ class _StockDetailPageState extends State<StockDetailPage> {
         exp: expApi,
         rack: _rackCtrl.text,
         hsn: _hsnCtrl.text,
-        itemQty: itemQty,
-        stock: stockQty,
+        qty: itemQty ?? stockQty,
         mrp: _parseNum(_mrpCtrl.text),
-        holdQty: _parseNum(_holdQtyCtrl.text),
         gst: _parseNum(_gstCtrl.text),
       );
       if (!mounted) return;
-      if (!ok) {
-        _toast('Could not save changes on server.');
+      if (saved == null) {
+        _toast('Could not create stock on server.');
         return;
       }
-
-      saved = StockItemModel(
-        stockDisplayId: _item.stockDisplayId,
-        entryStockId: _item.entryStockId,
-        qrToken: _item.qrToken,
-        stockDate: _item.stockDate,
-        medicine: medicine,
-        potency: _emptyToNull(_potencyCtrl.text),
-        packing: _emptyToNull(_packingCtrl.text),
-        company: _emptyToNull(_companyCtrl.text),
-        group: _emptyToNull(_groupCtrl.text),
-        itemQty: itemQty,
-        stock: stockQty,
-        mrp: _parseNum(_mrpCtrl.text),
-        batch: _emptyToNull(_batchCtrl.text),
-        mfd: _emptyToNull(_mfdCtrl.text),
-        exp: _emptyToNull(_expCtrl.text),
-        expSortRaw: _item.expSortRaw,
-        mfdSortRaw: _item.mfdSortRaw,
-        rack: _emptyToNull(_rackCtrl.text),
-        hsn: _emptyToNull(_hsnCtrl.text),
-        gst: _parseNum(_gstCtrl.text),
-        holdQty: _parseNum(_holdQtyCtrl.text),
-        availableStock: stockQty,
-        expiryColorState: _item.expiryColorState,
+      // Do not force-refresh the stock list here — that reloads page 1 and
+      // clears active search hits ("No matches…" glitch). List page merges
+      // via prependLocalItem after pop.
+      _toast(
+        'Stock created'
+        '${saved.stockDisplayId != null || saved.entryStockId != null ? ' (No. ${saved.stockDisplayId ?? saved.entryStockId})' : ''}.',
       );
-      _toast('Stock updated.');
       Navigator.of(context).pop(saved);
-    } finally {
-      if (mounted) setState(() => _saving = false);
+      return;
     }
+
+    final entryId = _item.entryStockId;
+    if (entryId == null || entryId <= 0) {
+      _toast('Cannot edit: stock row id missing on server.');
+      return;
+    }
+
+    final ok = await FlutterStockWebApi.updateEntry(
+      email: email,
+      password: pass,
+      apiToken: login.sessionId,
+      entryStockId: entryId,
+      medicine: medicine,
+      potency: _potencyCtrl.text,
+      packing: _packingCtrl.text,
+      company: _companyCtrl.text,
+      group: _groupCtrl.text,
+      batch: _batchCtrl.text,
+      mfd: mfdApi,
+      exp: expApi,
+      rack: _rackCtrl.text,
+      hsn: _hsnCtrl.text,
+      itemQty: itemQty,
+      stock: stockQty,
+      mrp: _parseNum(_mrpCtrl.text),
+      gst: _parseNum(_gstCtrl.text),
+      stockDate: _item.stockDate,
+    );
+    if (!mounted) return;
+    if (!ok) {
+      _toast('Could not save changes on server.');
+      return;
+    }
+
+    final saved = StockItemModel(
+      stockDisplayId: _item.stockDisplayId,
+      entryStockId: _item.entryStockId,
+      qrToken: _item.qrToken,
+      stockDate: _item.stockDate,
+      medicine: medicine,
+      potency: _emptyToNull(_potencyCtrl.text),
+      packing: _emptyToNull(_packingCtrl.text),
+      company: _emptyToNull(_companyCtrl.text),
+      group: _emptyToNull(_groupCtrl.text),
+      itemQty: itemQty,
+      stock: stockQty,
+      mrp: _parseNum(_mrpCtrl.text),
+      batch: _emptyToNull(_batchCtrl.text),
+      mfd: _emptyToNull(_mfdCtrl.text),
+      exp: _emptyToNull(_expCtrl.text),
+      expSortRaw: _item.expSortRaw,
+      mfdSortRaw: _item.mfdSortRaw,
+      rack: _emptyToNull(_rackCtrl.text),
+      hsn: _emptyToNull(_hsnCtrl.text),
+      gst: _parseNum(_gstCtrl.text),
+      holdQty: _parseNum(_holdQtyCtrl.text),
+      availableStock: stockQty,
+      expiryColorState: _item.expiryColorState,
+    );
+    // Skip force-refresh — replaceLocalItem on the list keeps search hits.
+    if (!mounted) return;
+    _toast('Stock updated.');
+    Navigator.of(context).pop(saved);
   }
 
   static String? _emptyToNull(String text) {
@@ -552,12 +747,14 @@ class _StockDetailPageState extends State<StockDetailPage> {
                 if (!widget.isNew) ...[
                   _Meta('Stock Date', _item.stockDate ?? '—'),
                   _Meta(
-                    'Stock ID',
+                    'Stock Number',
                     _item.stockDisplayId != null
                         ? '${_item.stockDisplayId}'
                         : '—',
                   ),
                 ],
+                if (widget.isNew && _item.stockDisplayId != null)
+                  _Meta('Stock Number', '${_item.stockDisplayId}'),
                 _dropdownOrMeta(
                   'Potency',
                   _potencyCtrl,

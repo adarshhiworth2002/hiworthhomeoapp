@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../features/services/calendar_date.dart';
+import '../features/services/invoice_series_filter.dart';
 import '../features/services/payment_book_service.dart';
 import '../models/invoice_summary_model.dart';
 import '../models/payment_book_model.dart';
@@ -22,6 +23,13 @@ class PaymentBookViewModel extends ChangeNotifier {
   List<InvoiceSummaryModel> get visibleInvoices {
     return book.invoices
         .where(filter.matches)
+        .where(
+          (inv) => InvoiceSeriesFilter.isArSeries(
+            invoiceNumber: inv.invoiceNumber,
+            displayNumber: inv.displayNumber,
+            sequencePrefix: inv.sequencePrefix,
+          ),
+        )
         .toList(growable: false);
   }
 

@@ -269,11 +269,37 @@ class LabelStockService {
     return out;
   }
 
+  static List<String> batchesFor(
+    List<StockItemModel> items,
+    String medicine, {
+    String? potency,
+    String? packing,
+  }) {
+    final med = medicine.trim().toLowerCase();
+    final pot = potency?.trim().toLowerCase();
+    final pack = packing?.trim().toLowerCase();
+    final set = <String>{};
+    final out = <String>[];
+    for (final item in items) {
+      if (item.medicineLabel.toLowerCase() != med) continue;
+      final itemPot = (item.potency ?? '').trim().toLowerCase();
+      if (pot != null && pot.isNotEmpty && itemPot != pot) continue;
+      final itemPack = (item.packing ?? '').trim().toLowerCase();
+      if (pack != null && pack.isNotEmpty && itemPack != pack) continue;
+      final batch = (item.batch ?? '').trim();
+      if (batch.isEmpty) continue;
+      if (set.add(batch.toUpperCase())) out.add(batch);
+    }
+    out.sort((a, b) => a.compareTo(b));
+    return out;
+  }
+
   static StockItemModel? resolveSelection(
     List<StockItemModel> items, {
     String? medicine,
     String? potency,
     String? packing,
+    String? batch,
   }) {
     final med = medicine?.trim();
     if (med == null || med.isEmpty) return null;
@@ -281,6 +307,7 @@ class LabelStockService {
     final medLower = med.toLowerCase();
     final potLower = potency?.trim().toLowerCase();
     final packLower = packing?.trim().toLowerCase();
+    final batchLower = batch?.trim().toLowerCase();
 
     StockItemModel? best;
     var bestScore = -1;
@@ -291,6 +318,7 @@ class LabelStockService {
       var score = 10;
       final itemPot = (item.potency ?? '').trim().toLowerCase();
       final itemPack = (item.packing ?? '').trim().toLowerCase();
+      final itemBatch = (item.batch ?? '').trim().toLowerCase();
 
       if (potLower != null && potLower.isNotEmpty) {
         if (itemPot == potLower) {
@@ -303,6 +331,14 @@ class LabelStockService {
       if (packLower != null && packLower.isNotEmpty) {
         if (itemPack == packLower) {
           score += 5;
+        } else {
+          continue;
+        }
+      }
+
+      if (batchLower != null && batchLower.isNotEmpty) {
+        if (itemBatch == batchLower) {
+          score += 8;
         } else {
           continue;
         }

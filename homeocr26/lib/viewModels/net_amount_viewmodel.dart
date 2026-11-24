@@ -9,6 +9,7 @@ import '../features/services/api_request_helper.dart';
 import '../features/services/api_response_helper.dart';
 import '../features/services/calendar_date.dart';
 import '../features/services/endPoints.dart';
+import '../features/services/invoice_series_filter.dart';
 import '../models/net_amount_model.dart';
 import 'login_viewmodel.dart';
 
@@ -265,10 +266,21 @@ class NetAmountViewModel extends ChangeNotifier {
   }
 
   List<NetAmountRow> _filterByStatus(List<NetAmountRow> rows) {
+    // You Got retail: A / R series only. You Gave (supplier) keeps all.
+    final source = identical(rows, youGotInvoices)
+        ? rows.where(
+            (row) => InvoiceSeriesFilter.isArSeries(
+              invoiceNumber: row.invoiceNumber,
+              displayNumber: row.displayNumber,
+              sequencePrefix: row.sequencePrefix,
+            ),
+          )
+        : rows;
+
     if (statusFilters.isEmpty || statusFilters.contains('all')) {
-      return List<NetAmountRow>.from(rows);
+      return List<NetAmountRow>.from(source);
     }
-    return rows
+    return source
         .where((row) => statusFilters.contains(row.sectionKey))
         .toList();
   }

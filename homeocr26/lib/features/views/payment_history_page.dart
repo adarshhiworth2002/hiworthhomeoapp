@@ -3,6 +3,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../services/invoice_series_filter.dart';
 import '../services/prefix_search.dart';
 import '../services/settled_payment_store.dart';
 import '../../models/invoice_summary_model.dart';
@@ -32,7 +33,9 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
   late final TextEditingController _searchController;
   late final TabController _tabController;
   String _searchQuery = '';
+  /// Default status selection kept for totals / fallback logic.
   String _statusFilter = 'all';
+  PaymentBookRowStyle? _styleFilter;
   Set<String> _settledKeys = {};
   List<InvoiceSummaryModel> _settledItems = const [];
   bool _settledReady = false;
@@ -140,6 +143,13 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
             invoiceNumber: item.invoiceNumber,
           ),
         )
+        .where(
+          (item) => InvoiceSeriesFilter.isArSeries(
+            invoiceNumber: item.invoiceNumber,
+            displayNumber: item.displayNumber,
+            sequencePrefix: item.sequencePrefix,
+          ),
+        )
         .toList(growable: false);
   }
 
@@ -147,6 +157,18 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
     final base = _tabController.index == 0
         ? _filter(_activeItems(model.items))
         : _filter(_settledItems);
+    final style = _styleFilter;
+    if (style != null) {
+      return base
+          .where(
+            (inv) => PaymentBookColorLegend.matches(
+              inv.paymentBookRowStyle,
+              style,
+            ),
+          )
+          .toList(growable: false);
+    }
+    // Default selection: All.
     if (_statusFilter == 'all') return base;
     return base
         .where((inv) => inv.sectionKey == _statusFilter)
@@ -289,16 +311,21 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
                       },
                     ),
                   ),
+                // Status chips replaced by tappable colour legend.
+                // Default _statusFilter ('all') is kept for totals.
+                // Padding(
+                //   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                //   child: InvoiceStatusFilterChips(
+                //     selected: _statusFilter,
+                //     onSelected: (v) => setState(() => _statusFilter = v),
+                //   ),
+                // ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: InvoiceStatusFilterChips(
-                    selected: _statusFilter,
-                    onSelected: (v) => setState(() => _statusFilter = v),
+                  child: PaymentBookColorLegend(
+                    selected: _styleFilter,
+                    onSelected: (style) => setState(() => _styleFilter = style),
                   ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: PaymentBookColorLegend(),
                 ),
                 Expanded(
                   child: TabBarView(
@@ -321,7 +348,17 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
 
   Widget _buildHistoryList(PaymentHistoryViewModel model) {
     var active = _filter(_activeItems(model.items));
-    if (_statusFilter != 'all') {
+    final style = _styleFilter;
+    if (style != null) {
+      active = active
+          .where(
+            (inv) => PaymentBookColorLegend.matches(
+              inv.paymentBookRowStyle,
+              style,
+            ),
+          )
+          .toList(growable: false);
+    } else if (_statusFilter != 'all') {
       active = active
           .where((inv) => inv.sectionKey == _statusFilter)
           .toList(growable: false);
@@ -387,7 +424,17 @@ class _PaymentHistoryPageState extends State<PaymentHistoryPage>
 
   Widget _buildSettledList(PaymentHistoryViewModel model) {
     var settled = _filter(_settledItems);
-    if (_statusFilter != 'all') {
+    final style = _styleFilter;
+    if (style != null) {
+      settled = settled
+          .where(
+            (inv) => PaymentBookColorLegend.matches(
+              inv.paymentBookRowStyle,
+              style,
+            ),
+          )
+          .toList(growable: false);
+    } else if (_statusFilter != 'all') {
       settled = settled
           .where((inv) => inv.sectionKey == _statusFilter)
           .toList(growable: false);

@@ -44,6 +44,7 @@ class _AmountBookCustomerDetailPageState
       () async {
         if (!mounted) return;
         final model = context.read<AmountBookViewModel>();
+        model.applyPaymentsFromSharedCache();
         await model.fetch(
           context,
           silent: true,
@@ -58,8 +59,8 @@ class _AmountBookCustomerDetailPageState
           ),
         );
       },
-      interval: const Duration(seconds: 3),
-      immediate: false,
+      interval: const Duration(seconds: 2),
+      immediate: true,
     );
   }
 

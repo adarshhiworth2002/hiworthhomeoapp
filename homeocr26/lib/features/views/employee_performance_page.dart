@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../services/calendar_date.dart';
+import '../services/invoice_series_filter.dart';
 import '../services/prefix_search.dart';
 import '../../models/employee_performance_model.dart';
 import '../../models/invoice_summary_model.dart';
@@ -407,7 +409,7 @@ class _EmployeeKpiDashboardPageState extends State<EmployeeKpiDashboardPage>
             builder: (_) => ChangeNotifierProvider.value(
               value: model,
               child: CompletedTodayPage(
-                invoices: model.paidInvoices,
+                invoices: model.allInvoices,
                 reportDate: model.summary.reportDate,
                 expectedCount: model.summary.billsCompletedToday,
               ),
@@ -626,6 +628,7 @@ class _EmployeeBillsListPageState extends State<EmployeeBillsListPage>
         _toDate = _fromDate;
       }
     });
+    unawaited(_loadWebsiteBills());
   }
 
   Future<void> _pickTo() async {
@@ -648,6 +651,7 @@ class _EmployeeBillsListPageState extends State<EmployeeBillsListPage>
     );
     if (picked == null || !mounted) return;
     setState(() => _toDate = _dateOnly(picked));
+    unawaited(_loadWebsiteBills());
   }
 
   void _clearDates() {
@@ -662,6 +666,13 @@ class _EmployeeBillsListPageState extends State<EmployeeBillsListPage>
     // Website already filtered by date when bills were loaded; still apply
     // client-side date + search so Search after picking dates stays snappy.
     return _group.invoices.where((invoice) {
+      if (!InvoiceSeriesFilter.isArSeries(
+        invoiceNumber: invoice.invoiceNumber,
+        displayNumber: invoice.displayNumber,
+        sequencePrefix: invoice.sequencePrefix,
+      )) {
+        return false;
+      }
       if (!_invoiceInDateRange(invoice.invoiceDate, _fromDate, _toDate)) {
         return false;
       }
@@ -993,26 +1004,7 @@ String _formatDateOnly(DateTime value) {
   return '$month/$day/${value.year}';
 }
 
-DateTime? _parseInvoiceDate(String? value) {
-  if (value == null) return null;
-  final text = value.trim();
-  if (text.isEmpty) return null;
-
-  final iso = DateTime.tryParse(text);
-  if (iso != null) return _dateOnly(iso);
-
-  // MM/DD/YYYY or DD/MM/YYYY — prefer year-last with month first (app format).
-  final slash = RegExp(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$').firstMatch(text);
-  if (slash != null) {
-    final a = int.parse(slash.group(1)!);
-    final b = int.parse(slash.group(2)!);
-    final y = int.parse(slash.group(3)!);
-    if (a > 12) return DateTime(y, b, a); // DD/MM/YYYY
-    return DateTime(y, a, b); // MM/DD/YYYY
-  }
-
-  return null;
-}
+DateTime? _parseInvoiceDate(String? value) => CalendarDate.parse(value);
 
 bool _invoiceInDateRange(
   String? invoiceDate,

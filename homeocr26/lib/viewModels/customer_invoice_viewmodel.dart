@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../features/services/invoice_b2b_index.dart';
+import '../features/services/invoice_series_filter.dart';
 import '../features/services/payment_book_service.dart';
 import '../features/services/payment_history_service.dart';
 import '../models/invoice_summary_model.dart';
@@ -412,6 +413,17 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
     var list = state == 'all'
         ? List<InvoiceSummaryModel>.from(catalog)
         : catalog.where((inv) => inv.sectionKey == state).toList();
+
+    // Retail A / R series only — hide CR and other sequences.
+    list = list
+        .where(
+          (inv) => InvoiceSeriesFilter.isArSeries(
+            invoiceNumber: inv.invoiceNumber,
+            displayNumber: inv.displayNumber,
+            sequencePrefix: inv.sequencePrefix,
+          ),
+        )
+        .toList();
 
     list.sort((a, b) {
       final da = a.invoiceDate ?? '';

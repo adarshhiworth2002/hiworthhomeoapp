@@ -245,9 +245,7 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
     await StatusDialog.show(
       context: context,
       title: 'Success',
-      message: widget.deferServerCommit
-          ? 'Added to bill (save to commit)'
-          : 'Medicine quantity added',
+      message: 'QR code scanned successfully',
       type: StatusType.success,
     );
     try {
@@ -653,7 +651,7 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
           ),
           const SizedBox(width: 14),
           Text(
-            isLabel ? 'Medicine found in stock' : 'Successfully Scanned',
+            isLabel ? 'Label matched in stock' : 'QR code scanned successfully',
             style: const TextStyle(
               color: sectionText,
               fontSize: 18,
@@ -830,6 +828,7 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
     final medicineOptions = model.labelMedicineOptions;
     final potencyOptions = model.labelPotencyOptions;
     final packingOptions = model.labelPackingOptions;
+    final batchOptions = model.labelBatchOptions;
     final stockQty = _displayLabelStock(model);
 
     return Padding(
@@ -882,6 +881,15 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
                   items: packingOptions,
                   enabled: model.labelMedicine != null,
                   onChanged: model.setLabelPacking,
+                ),
+                const Divider(color: sectionTextMuted),
+                _LabelDropdown(
+                  label: 'Batch',
+                  icon: Icons.qr_code_2_outlined,
+                  value: model.labelBatch,
+                  items: batchOptions,
+                  enabled: model.labelMedicine != null,
+                  onChanged: model.setLabelBatch,
                 ),
                 const Divider(color: sectionTextMuted),
                 _rowItem(
@@ -1067,11 +1075,15 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
                           if (_isLabelScanSuccessful(model)) {
                             final scanQty = _freeLabelStock(model);
                             if (model.selectedLabelStock == null) {
+                              final needBatch =
+                                  model.labelBatchOptions.length > 1 &&
+                                  (model.labelBatch ?? '').trim().isEmpty;
                               StatusDialog.show(
                                 context: context,
                                 title: 'Selection Error',
-                                message:
-                                    'Select medicine, potency, and packing from stock.',
+                                message: needBatch
+                                    ? 'Select the batch to match the correct stock.'
+                                    : 'Select medicine, potency, packing, and batch from stock.',
                                 type: StatusType.info,
                               );
                               return;
@@ -1079,10 +1091,10 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
                             if (quantity > scanQty) {
                               StatusDialog.show(
                                 context: context,
-                                title: "Quantity Error",
+                                title: 'Quantity Error',
                                 message:
-                                    'Required quantity is greater than stock quantity '
-                                    '(${_formatQty(scanQty)})',
+                                    'Quantity is high. Available stock is '
+                                    '${_formatQty(scanQty)}.',
                                 type: StatusType.info,
                               );
                               return;
@@ -1149,10 +1161,10 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
                           } else if (quantity > scanQty) {
                             StatusDialog.show(
                               context: context,
-                              title: "Quantity Error",
+                              title: 'Quantity Error',
                               message:
-                                  'Required quantity is greater than stock quantity '
-                                  '(${_formatQty(scanQty)})',
+                                  'Quantity is high. Available stock is '
+                                  '${_formatQty(scanQty)}.',
                               type: StatusType.info,
                             );
                           } else if (widget.deferServerCommit) {

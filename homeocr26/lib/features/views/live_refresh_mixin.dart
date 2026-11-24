@@ -26,12 +26,21 @@ mixin LiveRefreshMixin<T extends StatefulWidget> on State<T> {
       (_) => unawaited(_runLiveRefresh(refresh)),
     );
     if (immediate) {
-      unawaited(_runLiveRefresh(refresh));
+      // Never refresh synchronously from initState — notifyListeners during
+      // build crashes Provider / Tooltip tickers.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_liveRefreshStopped && mounted) {
+          unawaited(_runLiveRefresh(refresh));
+        }
+      });
     }
   }
 
   Future<void> _runLiveRefresh(Future<void> Function() refresh) async {
     if (_liveRefreshStopped || !mounted || _liveRefreshBusy) return;
+    // Invoice edit pauses global sync — skip list polls underneath so Save /
+    // line hydrate are not starved by payment-book / cheque / invoice lists.
+    if (LiveDataSync.isPaused) return;
     _liveRefreshBusy = true;
     try {
       await refresh();

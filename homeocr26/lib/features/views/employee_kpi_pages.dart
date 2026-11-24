@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -5,25 +7,31 @@ import '../../models/employee_performance_model.dart';
 import '../../models/employee_timer_log_model.dart';
 import '../../models/invoice_summary_model.dart';
 import '../../viewModels/employee_performance_viewmodel.dart';
+import '../services/calendar_date.dart';
+import '../services/invoice_series_filter.dart';
 import '../widgets/app_responsive.dart';
 import '../widgets/system_safe.dart';
 import 'employee_performance_page.dart';
 import '../theme.dart';
 import 'live_refresh_mixin.dart';
 
-/// Website "Completed Today" — paid bills in date range.
+/// Website "Bills Completed Today" — invoices billed in the date range
+/// (any status, including Draft — matches the website worker Today count).
 class CompletedTodayPage extends StatefulWidget {
   const CompletedTodayPage({
     super.key,
     required this.invoices,
     this.reportDate,
     this.expectedCount,
+    this.employeeName,
   });
 
-  /// Already paid invoices from the viewmodel.
+  /// Seed invoices (shown immediately while website bills load).
   final List<InvoiceSummaryModel> invoices;
   final String? reportDate;
   final int? expectedCount;
+  /// When set, only this worker's bills are listed (graph drill-down).
+  final String? employeeName;
 
   @override
   State<CompletedTodayPage> createState() => _CompletedTodayPageState();
@@ -33,8 +41,8 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
     with LiveRefreshMixin {
   late DateTime _fromDate;
   late DateTime _toDate;
-  late List<InvoiceSummaryModel> _source;
   late List<InvoiceSummaryModel> _results;
+  bool _loading = false;
 
   @override
   void initState() {
@@ -42,9 +50,11 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
     final report = _parseDate(widget.reportDate) ?? _dateOnly(DateTime.now());
     _fromDate = report;
     _toDate = report;
-    _source = widget.invoices;
-    _results = _filter();
+    _results = _seedForRange();
     startLiveRefresh(_onRefresh);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_loadBills());
+    });
   }
 
   @override
@@ -53,20 +63,46 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
     super.dispose();
   }
 
-  bool _isPaid(InvoiceSummaryModel inv) {
-    if (inv.isPaid) return true;
-    if (inv.sectionKey == 'paid') return true;
-    return inv.displayPaymentHistoryStatus.toLowerCase().trim() == 'paid';
-  }
-
-  List<InvoiceSummaryModel> _filter() {
-    return _source.where((inv) {
-      if (!_isPaid(inv)) return false;
+  List<InvoiceSummaryModel> _seedForRange() {
+    final nameKey = (widget.employeeName ?? '').trim().toLowerCase();
+    return widget.invoices.where((inv) {
+      if (nameKey.isNotEmpty) {
+        final billed = (inv.billedBy ?? '').trim().toLowerCase();
+        if (billed != nameKey) return false;
+      }
+      if (!InvoiceSeriesFilter.isArSeries(
+        invoiceNumber: inv.invoiceNumber,
+        displayNumber: inv.displayNumber,
+        sequencePrefix: inv.sequencePrefix,
+      )) {
+        return false;
+      }
       final d = _parseDate(inv.invoiceDate);
       if (d == null) return false;
       if (d.isBefore(_fromDate) || d.isAfter(_toDate)) return false;
       return true;
     }).toList(growable: false);
+  }
+
+  Future<void> _loadBills() async {
+    if (!mounted) return;
+    setState(() => _loading = true);
+    try {
+      final model = context.read<EmployeePerformanceViewModel>();
+      final bills = await model.fetchBillsCompletedInRange(
+        context,
+        dateFrom: _fromDate,
+        dateTo: _toDate,
+        employeeName: widget.employeeName,
+      );
+      if (!mounted) return;
+      setState(() => _results = bills);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _results = _seedForRange());
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   Future<void> _onRefresh() async {
@@ -77,10 +113,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
       waitForInvoices: false,
     );
     if (!mounted) return;
-    setState(() {
-      _source = model.paidInvoices;
-      _results = _filter();
-    });
+    await _loadBills();
   }
 
   Future<void> _pickFrom() async {
@@ -96,6 +129,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
       _fromDate = _dateOnly(picked);
       if (_toDate.isBefore(_fromDate)) _toDate = _fromDate;
     });
+    unawaited(_loadBills());
   }
 
   Future<void> _pickTo() async {
@@ -108,6 +142,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
     );
     if (picked == null || !mounted) return;
     setState(() => _toDate = _dateOnly(picked));
+    unawaited(_loadBills());
   }
 
   Widget _dateTheme(BuildContext context, Widget? child) {
@@ -124,7 +159,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
     );
   }
 
-  void _search() => setState(() => _results = _filter());
+  void _search() => unawaited(_loadBills());
 
   void _openRow(InvoiceSummaryModel invoice) {
     Navigator.of(context).push(
@@ -189,7 +224,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton(
-                    onPressed: _search,
+                    onPressed: _loading ? null : _search,
                     style: FilledButton.styleFrom(
                       backgroundColor: const Color(0xFF2F80ED),
                       foregroundColor: Colors.white,
@@ -198,9 +233,9 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
                         borderRadius: BorderRadius.circular(8),
                       ),
                     ),
-                    child: const Text(
-                      'Search',
-                      style: TextStyle(fontWeight: FontWeight.w700),
+                    child: Text(
+                      _loading ? 'Loading…' : 'Search',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
                 ),
@@ -209,8 +244,10 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
-                      '${_results.length} paid bill(s)'
-                      '${widget.expectedCount != null ? ' · KPI: ${widget.expectedCount}' : ''}',
+                      _loading
+                          ? 'Loading bills…'
+                          : '${_results.length} bill(s)'
+                              '${widget.expectedCount != null ? ' · KPI: ${widget.expectedCount}' : ''}',
                       style: TextStyle(
                         color: sectionTextMuted,
                         fontSize: 13,
@@ -225,7 +262,21 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
             child: RefreshIndicator(
               color: const Color(0xFF00BCF8),
               onRefresh: _onRefresh,
-              child: _results.isEmpty
+              child: _loading && _results.isEmpty
+                  ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: const [
+                        SizedBox(
+                          height: 220,
+                          child: Center(
+                            child: CircularProgressIndicator(
+                              color: Color(0xFF00BCF8),
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  : _results.isEmpty
                   ? ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       children: [
@@ -233,7 +284,7 @@ class _CompletedTodayPageState extends State<CompletedTodayPage>
                           height: MediaQuery.sizeOf(context).height * 0.35,
                           child: const Center(
                             child: Text(
-                              'No paid bills in this date range',
+                              'No bills in this date range',
                               style: TextStyle(color: sectionTextMuted),
                             ),
                           ),
@@ -1027,15 +1078,10 @@ class _EmployeePerformanceGraphPageState
             builder: (_) => ChangeNotifierProvider.value(
               value: model,
               child: CompletedTodayPage(
-                invoices: model.paidInvoices
-                    .where(
-                      (inv) =>
-                          (inv.billedBy ?? '').trim().toLowerCase() ==
-                          group.employeeName.trim().toLowerCase(),
-                    )
-                    .toList(growable: false),
+                invoices: model.allInvoices,
                 reportDate: widget.reportDate,
                 expectedCount: group.billsToday,
+                employeeName: group.employeeName,
               ),
             ),
           ),
@@ -1475,22 +1521,7 @@ class _Line extends StatelessWidget {
 
 DateTime _dateOnly(DateTime v) => DateTime(v.year, v.month, v.day);
 
-DateTime? _parseDate(String? value) {
-  if (value == null) return null;
-  final text = value.trim();
-  if (text.isEmpty) return null;
-  final iso = DateTime.tryParse(text);
-  if (iso != null) return _dateOnly(iso);
-  final slash = RegExp(r'^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$').firstMatch(text);
-  if (slash != null) {
-    final a = int.parse(slash.group(1)!);
-    final b = int.parse(slash.group(2)!);
-    final y = int.parse(slash.group(3)!);
-    if (a > 12) return DateTime(y, b, a);
-    return DateTime(y, a, b);
-  }
-  return null;
-}
+DateTime? _parseDate(String? value) => CalendarDate.parse(value);
 
 String _fmtDate(DateTime v) {
   final m = v.month.toString().padLeft(2, '0');

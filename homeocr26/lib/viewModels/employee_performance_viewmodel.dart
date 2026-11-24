@@ -8,8 +8,10 @@ import 'package:provider/provider.dart';
 import '../features/services/WebApi/web_api_impl.dart';
 import '../features/services/api_request_helper.dart';
 import '../features/services/auth_session_store.dart';
+import '../features/services/calendar_date.dart';
 import '../features/services/employee_performance_web_api.dart';
 import '../features/services/endPoints.dart';
+import '../features/services/invoice_series_filter.dart';
 import '../features/services/payment_history_service.dart';
 import '../models/employee_performance_model.dart';
 import '../models/employee_timer_log_model.dart';
@@ -69,6 +71,11 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
           loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
           invoices = _mergeInvoiceLists(invoices, web.billsByWorker);
         }
+      } else if (_missingWorkMinutes(loadedSummary.apiEmployees)) {
+        loadedSummary = await _mergeKpiWorkMinutesFromWebsite(
+          loginModel,
+          loadedSummary,
+        );
       }
       _sharedSummary = loadedSummary;
       _sharedEmployees = _mergeEmployees(loadedSummary, invoices);
@@ -142,6 +149,7 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
       if (_disposed) return;
       // Flutter API often returns empty workers while the website list has
       // people (e.g. KIRAN, Pharmacy Admin). Fill from website HTML + bills.
+      // Work minutes live on `/employee-performance/kpi` chart JSON.
       Map<int, List<InvoiceSummaryModel>> webBills = const {};
       if (loadedSummary.apiEmployees.isEmpty) {
         final web = await _loadWorkersWithStatsFromWebsite(loginModel);
@@ -150,6 +158,12 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
           loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
           webBills = web.billsByWorker;
         }
+      } else if (_missingWorkMinutes(loadedSummary.apiEmployees)) {
+        loadedSummary = await _mergeKpiWorkMinutesFromWebsite(
+          loginModel,
+          loadedSummary,
+        );
+        if (_disposed) return;
       }
       summary = loadedSummary;
       final cachedInvoices = PaymentHistoryService.cachedInvoices;
@@ -242,9 +256,39 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
     return out;
   }
 
-  /// Paid bills only — matches website "Bills Completed Today".
+  /// Paid bills only (legacy helper).
   List<InvoiceSummaryModel> get paidInvoices =>
       allInvoices.where(_isPaidBill).toList(growable: false);
+
+  /// Bills in [from]–[to] for the KPI "Bills Completed Today" card.
+  /// Website counts invoices billed that day (any status, including Draft).
+  List<InvoiceSummaryModel> invoicesCompletedInRange({
+    DateTime? from,
+    DateTime? to,
+    String? employeeName,
+  }) {
+    final fromDay = from == null ? null : DateTime(from.year, from.month, from.day);
+    final toDay = to == null ? null : DateTime(to.year, to.month, to.day);
+    final nameKey = (employeeName ?? '').trim().toLowerCase();
+    return allInvoices.where((inv) {
+      if (nameKey.isNotEmpty) {
+        final billed = (inv.billedBy ?? '').trim().toLowerCase();
+        if (billed != nameKey) return false;
+      }
+      if (!InvoiceSeriesFilter.isArSeries(
+        invoiceNumber: inv.invoiceNumber,
+        displayNumber: inv.displayNumber,
+        sequencePrefix: inv.sequencePrefix,
+      )) {
+        return false;
+      }
+      final day = CalendarDate.parse(inv.invoiceDate);
+      if (day == null) return false;
+      if (fromDay != null && day.isBefore(fromDay)) return false;
+      if (toDay != null && day.isAfter(toDay)) return false;
+      return true;
+    }).toList(growable: false);
+  }
 
   static bool _isPaidBill(InvoiceSummaryModel inv) {
     if (inv.isPaid) return true;
@@ -253,6 +297,77 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
     if (status == 'paid') return true;
     final payment = (inv.paymentState ?? '').toLowerCase().trim();
     return payment == 'paid' || payment == 'in_payment';
+  }
+
+  /// Loads website worker bills for [dateFrom]–[dateTo] across employees.
+  Future<List<InvoiceSummaryModel>> fetchBillsCompletedInRange(
+    BuildContext context, {
+    required DateTime dateFrom,
+    required DateTime dateTo,
+    String? employeeName,
+  }) async {
+    final nameKey = (employeeName ?? '').trim().toLowerCase();
+    final groups = nameKey.isEmpty
+        ? employees
+        : employees
+            .where((e) => e.employeeName.trim().toLowerCase() == nameKey)
+            .toList(growable: false);
+
+    final byKey = <String, InvoiceSummaryModel>{};
+    void put(InvoiceSummaryModel inv) {
+      final key = (inv.id != null && inv.id! > 0)
+          ? 'id:${inv.id}'
+          : 'no:${inv.displayNumber}';
+      if (key == 'no:' || key == 'id:0') return;
+      byKey[key] = inv;
+    }
+
+    // Seed from already-attached invoices so UI is not empty while loading.
+    for (final inv in invoicesCompletedInRange(
+      from: dateFrom,
+      to: dateTo,
+      employeeName: employeeName,
+    )) {
+      put(inv);
+    }
+
+    final targets = groups.isNotEmpty
+        ? groups
+        : summary.apiEmployees
+            .map(
+              (row) => EmployeeBillsGroup(
+                employeeName: row.displayName,
+                invoices: const [],
+                performance: row,
+              ),
+            )
+            .toList(growable: false);
+
+    for (final group in targets) {
+      final bills = await fetchWorkerBills(
+        context,
+        group: group,
+        dateFrom: dateFrom,
+        dateTo: dateTo,
+      );
+      for (final inv in bills) {
+        final day = CalendarDate.parse(inv.invoiceDate);
+        if (day == null) continue;
+        final fromDay =
+            DateTime(dateFrom.year, dateFrom.month, dateFrom.day);
+        final toDay = DateTime(dateTo.year, dateTo.month, dateTo.day);
+        if (day.isBefore(fromDay) || day.isAfter(toDay)) continue;
+        put(inv);
+      }
+    }
+
+    final out = byKey.values.toList(growable: false)
+      ..sort((a, b) {
+        final d = (b.invoiceDate ?? '').compareTo(a.invoiceDate ?? '');
+        if (d != 0) return d;
+        return (b.invoiceNumber ?? '').compareTo(a.invoiceNumber ?? '');
+      });
+    return out;
   }
 
   static List<EmployeeTimerLog>? _timerCache;
@@ -479,13 +594,87 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
   ) {
     final todayTotal =
         workers.fold<int>(0, (sum, w) => sum + w.billsToday);
+    final avgMinutes = _averageWorkMinutes(workers);
     return base.copyWith(
       apiEmployees: workers,
       employeeCount: base.employeeCount > 0 ? base.employeeCount : workers.length,
       homeCount: base.homeCount > 0 ? base.homeCount : workers.length,
       billsCompletedToday:
           base.billsCompletedToday > 0 ? base.billsCompletedToday : todayTotal,
+      avgWorkTimeToday: (base.avgWorkTimeToday == null ||
+              base.avgWorkTimeToday!.isEmpty ||
+              base.avgWorkTimeToday == '00:00')
+          ? _formatMinutesAsHhMm(avgMinutes)
+          : base.avgWorkTimeToday,
     );
+  }
+
+  static bool _missingWorkMinutes(List<EmployeePerformanceRow> rows) {
+    if (rows.isEmpty) return true;
+    return rows.every((r) => r.workMinutesTotal <= 0);
+  }
+
+  static double _averageWorkMinutes(List<EmployeePerformanceRow> workers) {
+    if (workers.isEmpty) return 0;
+    final sum =
+        workers.fold<double>(0, (s, w) => s + w.workMinutesTotal);
+    return sum / workers.length;
+  }
+
+  static String _formatMinutesAsHhMm(double minutes) {
+    if (minutes <= 0) return '00:00';
+    final total = minutes.round();
+    final h = total ~/ 60;
+    final m = total % 60;
+    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
+  }
+
+  static Future<EmployeePerformanceSummary> _mergeKpiWorkMinutesFromWebsite(
+    LoginViewmodel loginModel,
+    EmployeePerformanceSummary base,
+  ) async {
+    final creds = await _webCredentials(loginModel);
+    if (creds.email.isEmpty || creds.password.isEmpty) return base;
+    try {
+      final chartRows = await EmployeePerformanceWebApi.fetchKpiChartRows(
+        email: creds.email,
+        password: creds.password,
+        apiToken: creds.token,
+      );
+      if (chartRows.isEmpty) return base;
+
+      final byId = <int, EmployeeKpiChartRow>{};
+      final byName = <String, EmployeeKpiChartRow>{};
+      for (final row in chartRows) {
+        if (row.id > 0) byId[row.id] = row;
+        final key = row.label.trim().toLowerCase();
+        if (key.isNotEmpty) byName[key] = row;
+      }
+
+      final merged = base.apiEmployees.map((emp) {
+        final chart = byId[emp.workerId ?? emp.id] ??
+            byName[emp.displayName.trim().toLowerCase()];
+        if (chart == null || chart.workMinutes <= 0) return emp;
+        return emp.copyWith(
+          workMinutesTotal: chart.workMinutes,
+          avgWorkMinutesToday: chart.workMinutes,
+          avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
+        );
+      }).toList(growable: false);
+
+      final avgMinutes = _averageWorkMinutes(merged);
+      return base.copyWith(
+        apiEmployees: merged,
+        avgWorkTimeToday: (base.avgWorkTimeToday == null ||
+                base.avgWorkTimeToday!.isEmpty ||
+                base.avgWorkTimeToday == '00:00')
+            ? _formatMinutesAsHhMm(avgMinutes)
+            : base.avgWorkTimeToday,
+      );
+    } catch (e, s) {
+      if (kDebugMode) debugPrint('employee kpi work minutes: $e\n$s');
+      return base;
+    }
   }
 
   static List<InvoiceSummaryModel> _mergeInvoiceLists(

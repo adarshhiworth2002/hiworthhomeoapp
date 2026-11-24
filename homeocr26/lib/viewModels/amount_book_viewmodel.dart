@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:provider/provider.dart';
 
 import '../features/services/auth_session_store.dart';
@@ -46,6 +47,18 @@ class _CustomerBalance {
 class AmountBookViewModel extends ChangeNotifier {
   AmountBookViewModel() {
     hydrateFromSharedCache();
+    CustomerPaymentListService.addRemovalListener(_onPaymentRemovedFromCache);
+  }
+
+  void _onPaymentRemovedFromCache(int paymentId) {
+    if (_disposed || paymentId <= 0) return;
+    final before = payments.length;
+    payments =
+        payments.where((p) => p.id != paymentId).toList(growable: false);
+    FlutterCustomerPaymentApi.clearPaymentDetailCache(paymentId);
+    if (payments.length == before) return;
+    _loadedAt = DateTime.now();
+    _safeNotify();
   }
 
   static const _cacheTtl = Duration(seconds: 3);
@@ -113,6 +126,16 @@ class AmountBookViewModel extends ChangeNotifier {
           time: _paymentBatchTime ?? DateTime.now(),
         ),
       );
+    } else if (lastKnown - totalPaid > 0.0001) {
+      // Payment cancelled / reduced — reset sticky log so Cash Book drops it.
+      _lastKnownPaidByInvoice[invoiceId] = totalPaid;
+      if (totalPaid > 0.0001) {
+        _paymentLogByInvoice[invoiceId] = [
+          PaymentLogEntry(amount: totalPaid, time: fallbackDate),
+        ];
+      } else {
+        _paymentLogByInvoice.remove(invoiceId);
+      }
     }
 
     final log = _paymentLogByInvoice[invoiceId];
@@ -337,12 +360,25 @@ class AmountBookViewModel extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    CustomerPaymentListService.removeRemovalListener(
+      _onPaymentRemovedFromCache,
+    );
     super.dispose();
   }
 
   void _safeNotify() {
     _invalidateLedgerCaches();
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    // Live refresh / cache listeners can fire while a route is mounting.
+    final phase = WidgetsBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_disposed) notifyListeners();
+      });
+      return;
+    }
+    notifyListeners();
   }
 
   static String _normName(String? name) => (name ?? '').trim().toLowerCase();
@@ -642,6 +678,8 @@ class AmountBookViewModel extends ChangeNotifier {
     }
 
     hydrateFromSharedCache();
+    // Cancel may have updated the shared cache while a prior fetch was busy.
+    applyPaymentsFromSharedCache();
 
     if (forceRefresh) {
       // Keep sticky advance/old on screen; ensureBalances overwrites when ready.
@@ -661,12 +699,14 @@ class AmountBookViewModel extends ChangeNotifier {
       return;
     }
 
-    // Have data but stale / head refresh — paint now, refresh quietly.
-    if (youGotInvoices.isNotEmpty && silent) {
-      _safeNotify();
+    // Live head polls must not be skipped while a slower fetch is in flight —
+    // that is why cancels only showed after manual refresh.
+    if (_fetchBusy && !headOnly) return;
+    if (_fetchBusy && headOnly) {
+      // Still pull payments head; skip invoice work if another fetch owns busy.
+      await _liveReconcilePayments(context);
+      return;
     }
-
-    if (_fetchBusy) return;
     _fetchBusy = true;
 
     if (!silent && youGotInvoices.isEmpty) {
@@ -1022,7 +1062,10 @@ class AmountBookViewModel extends ChangeNotifier {
         );
         if (fromWeb != null &&
             !_isUnsetBalance(fromWeb.advance, fromWeb.oldBalance)) {
-          return fromWeb;
+          return (
+            advance: fromWeb.advance,
+            oldBalance: fromWeb.oldBalance,
+          );
         }
       }
     }
@@ -1288,6 +1331,72 @@ class AmountBookViewModel extends ChangeNotifier {
       if (kDebugMode) debugPrint('cash book advance enrich: $e');
     } finally {
       _enrichBusy = false;
+    }
+  }
+
+  /// Instant Cash Book update after cancel — no network wait.
+  void removePaymentLocally(int paymentId) {
+    if (_disposed || paymentId <= 0) return;
+    // Shared cache notifies every open AmountBookViewModel (including this one).
+    CustomerPaymentListService.removeFromCache(paymentId);
+    FlutterCustomerPaymentApi.clearPaymentDetailCache(paymentId);
+  }
+
+  /// Apply shared payment cache when it already dropped a cancel (live sync).
+  bool applyPaymentsFromSharedCache() {
+    if (_disposed) return false;
+    final cached = CustomerPaymentListService.cached;
+    final cachedIds = <int>{
+      for (final p in cached)
+        if (p.id != null) p.id!,
+    };
+    final currentIds = <int>{
+      for (final p in payments)
+        if (p.id != null) p.id!,
+    };
+    if (cachedIds.length == currentIds.length &&
+        cachedIds.containsAll(currentIds)) {
+      return false;
+    }
+    payments = _stampPaymentTimes(cached);
+    _loadedAt = DateTime.now();
+    _safeNotify();
+    return true;
+  }
+
+  /// Lightweight live path: reconcile payments even when a full fetch is busy.
+  Future<void> _liveReconcilePayments(BuildContext context) async {
+    if (_disposed || !context.mounted) return;
+    try {
+      final loginModel = Provider.of<LoginViewmodel>(context, listen: false);
+      final sessionId = loginModel.sessionId;
+      if (sessionId == null || sessionId.isEmpty) return;
+      final paymentRows = await CustomerPaymentListService.fetch(
+        sessionId: sessionId,
+        headOnly: true,
+      );
+      if (_disposed) return;
+      final next = _stampPaymentTimes(paymentRows);
+      final beforeIds = <int>{
+        for (final p in payments)
+          if (p.id != null) p.id!,
+      };
+      final afterIds = <int>{
+        for (final p in next)
+          if (p.id != null) p.id!,
+      };
+      if (beforeIds.length == afterIds.length &&
+          beforeIds.containsAll(afterIds)) {
+        return;
+      }
+      payments = next;
+      youGotInvoices = _applyPaymentInvoiceResiduals(youGotInvoices, payments);
+      _loadedAt = DateTime.now();
+      _safeNotify();
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('AmountBookViewModel._liveReconcilePayments: $e');
+      }
     }
   }
 

@@ -48,6 +48,8 @@ class _AmountBookPageState extends State<AmountBookPage>
     });
     startLiveRefresh(
       () async {
+        // Apply any cancel already in shared cache before network.
+        _viewModel.applyPaymentsFromSharedCache();
         await _viewModel.fetch(
           context,
           silent: true,
@@ -59,9 +61,9 @@ class _AmountBookPageState extends State<AmountBookPage>
           _viewModel.prefetchBalances(context, refreshStale: true),
         );
       },
-      // Head refresh so website edits appear within a few seconds.
-      interval: const Duration(seconds: 3),
-      immediate: false,
+      // Fast live sync — website cancel/confirm shows in Cash Book quickly.
+      interval: const Duration(seconds: 2),
+      immediate: true,
     );
   }
 

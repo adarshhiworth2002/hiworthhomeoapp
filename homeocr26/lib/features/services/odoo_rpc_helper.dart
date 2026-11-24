@@ -69,12 +69,12 @@ class CustomerCreditLimitInfo {
 
     final bill = billAmount < 0 ? 0.0 : billAmount;
     final remaining = (creditLimit - outstanding);
-    return 'Customer credit limit exceeded.\n\n'
+    return 'Credit limit is exceeded.\n\n'
         'Credit Limit: ${money(creditLimit)}\n'
-        'Outstanding: ${money(outstanding)}\n'
-        'Available: ${money(remaining < 0 ? 0 : remaining)}\n'
+        'Used: ${money(outstanding)}\n'
+        'Remaining: ${money(remaining < 0 ? 0 : remaining)}\n'
         'This bill: ${money(bill)}\n\n'
-        'You can still save this bill.';
+        'Increase the credit limit on the website, or lower this bill amount, then try again.';
   }
 }
 
@@ -152,6 +152,23 @@ class OdooRpcHelper {
   static DateTime? _cachedWebSessionAt;
   static const _webSessionTtl = Duration(minutes: 15);
 
+  /// Stock create/edit still needs Odoo `entry.stock` write while global RPC
+  /// stays off for other app features. Nested calls share this gate.
+  static int _stockRpcBypassDepth = 0;
+
+  static bool get _rpcAllowed =>
+      AppConfig.odooRpcEnabled || _stockRpcBypassDepth > 0;
+
+  /// Run [action] with Odoo web RPC allowed (stock create / edit / masters).
+  static Future<T> withStockRpc<T>(Future<T> Function() action) async {
+    _stockRpcBypassDepth++;
+    try {
+      return await action();
+    } finally {
+      _stockRpcBypassDepth--;
+    }
+  }
+
   /// Flutter `/api/flutter/login` session is not always a valid Odoo
   /// `/web` session. Authenticate the same way as Customer WebView.
   static Future<String?> cachedWebSessionId({
@@ -159,8 +176,8 @@ class OdooRpcHelper {
     required String login,
     required String password,
   }) async {
-    // App features are Laravel + Flutter-local only. WebView authenticates itself.
-    if (!AppConfig.odooRpcEnabled) return null;
+    // App features are Laravel + Flutter-local only — except stock RPC bypass.
+    if (!_rpcAllowed) return null;
 
     final key = '$db|$login';
     final now = DateTime.now();
@@ -216,7 +233,7 @@ class OdooRpcHelper {
     required String login,
     required String password,
   }) async {
-    if (!AppConfig.odooRpcEnabled) return null;
+    if (!_rpcAllowed) return null;
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
@@ -248,7 +265,7 @@ class OdooRpcHelper {
     required String login,
     required String password,
   }) async {
-    if (!AppConfig.odooRpcEnabled) return null;
+    if (!_rpcAllowed) return null;
     final uri = Uri.parse('${AppConfig.odooBaseUrl}web/session/authenticate');
     final response = await http
         .post(
@@ -311,7 +328,7 @@ class OdooRpcHelper {
     List<dynamic> args = const [],
     Map<String, dynamic> kwargs = const {},
   }) async {
-    if (!AppConfig.odooRpcEnabled) return null;
+    if (!_rpcAllowed) return null;
     final uri = Uri.parse('${AppConfig.odooBaseUrl}web/dataset/call_kw');
     final body = {
       'jsonrpc': '2.0',
@@ -7656,19 +7673,26 @@ class OdooRpcHelper {
 
   static Future<int> nextStockDisplayId(String sessionId) async {
     try {
+      final available = await _modelFields(sessionId, 'entry.stock');
+      final preferDisplay = available.contains('stock_display_id');
       final rows = await callKw(
         sessionId: sessionId,
         model: 'entry.stock',
         method: 'search_read',
         args: const [[]],
         kwargs: {
-          'fields': ['id'],
+          'fields': preferDisplay
+              ? ['stock_display_id', 'id']
+              : ['id'],
           'limit': 1,
-          'order': 'id desc',
+          'order': preferDisplay ? 'stock_display_id desc' : 'id desc',
         },
       );
       if (rows is List && rows.isNotEmpty && rows.first is Map) {
-        final raw = Map<String, dynamic>.from(rows.first as Map)['id'];
+        final map = Map<String, dynamic>.from(rows.first as Map);
+        final raw = preferDisplay
+            ? (map['stock_display_id'] ?? map['id'])
+            : map['id'];
         final current = raw is int ? raw : int.tryParse('$raw') ?? 0;
         if (current > 0) return current + 1;
       }
@@ -7678,9 +7702,11 @@ class OdooRpcHelper {
     return 1;
   }
 
-  /// Website Stock ID is the Odoo `entry.stock` row id.
+  /// Website stock number from an `entry.stock` row.
   static int? displayIdFromEntryStockRow(Map<String, dynamic> row) {
-    return _m2oId(row['id']);
+    return _m2oId(row['stock_display_id']) ??
+        _m2oId(row['display_id']) ??
+        _m2oId(row['id']);
   }
 
   static Future<List<String>> searchMedicineNames(String sessionId) {
@@ -7913,12 +7939,39 @@ class OdooRpcHelper {
       final entryId = created is int ? created : int.tryParse('$created');
       if (entryId == null) return null;
 
+      // Read website stock number (stock_display_id), not just Odoo row id.
+      var displayId = entryId;
+      try {
+        final fields = <String>['id'];
+        if (available.contains('stock_display_id')) {
+          fields.add('stock_display_id');
+        }
+        if (available.contains('display_id')) fields.add('display_id');
+        final rows = await callKw(
+          sessionId: sessionId,
+          model: 'entry.stock',
+          method: 'search_read',
+          args: [
+            [
+              ['id', '=', entryId],
+            ],
+          ],
+          kwargs: {'fields': fields, 'limit': 1},
+        );
+        if (rows is List && rows.isNotEmpty && rows.first is Map) {
+          final map = Map<String, dynamic>.from(rows.first as Map);
+          displayId = displayIdFromEntryStockRow(map) ?? entryId;
+        }
+      } catch (_) {}
+
       if (kDebugMode) {
-        debugPrint('createEntryStock #$entryId → $writeVals');
+        debugPrint(
+          'createEntryStock #$entryId display=$displayId → $writeVals',
+        );
       }
 
       return StockItemModel(
-        stockDisplayId: entryId,
+        stockDisplayId: displayId,
         entryStockId: entryId,
         stockDate: todayIso,
         medicine: (medicine ?? '').trim().isEmpty ? null : medicine!.trim(),

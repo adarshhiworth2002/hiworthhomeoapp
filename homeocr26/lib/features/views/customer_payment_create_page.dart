@@ -10,9 +10,11 @@ import '../../viewModels/amount_book_viewmodel.dart';
 import '../../viewModels/login_viewmodel.dart';
 import '../services/appConfig.dart';
 import '../services/auth_session_store.dart';
+import '../services/customer_payment_list_service.dart';
 import '../services/flutter_customer_invoice_web_api.dart';
 import '../services/flutter_customer_payment_api.dart';
 import '../services/invoice_detail_service.dart';
+import '../services/live_data_sync.dart';
 import '../services/odoo_rpc_helper.dart';
 import '../services/payment_history_service.dart';
 import '../widgets/app_responsive.dart';
@@ -699,7 +701,7 @@ class _CustomerPaymentCreatePageState extends State<CustomerPaymentCreatePage> {
         backgroundColor: sectionCard,
         title: const Text('Cancel payment?', style: TextStyle(color: sectionText)),
         content: const Text(
-          'This will cancel/delete the draft on the website.',
+          'This will cancel/delete the payment on the website.',
           style: TextStyle(color: sectionTextMuted),
         ),
         actions: [
@@ -715,21 +717,59 @@ class _CustomerPaymentCreatePageState extends State<CustomerPaymentCreatePage> {
       ),
     );
     if (ok != true) return;
-    await _runAction(
-      label: 'Cancel',
-      run: (sid, pid) async {
-        if (await FlutterCustomerPaymentApi.actionPayment(
-          sessionId: sid,
-          paymentId: pid,
-          action: 'cancel',
-        )) {
-          return true;
-        }
-        return OdooRpcHelper.cancelPartnerPayment(sid, pid);
-      },
-      popOnSuccess: true,
-      successValue: false,
-    );
+
+    // Fast path: skip draft sync. Cash Book drops instantly; live sync stays clean.
+    setState(() => _busy = true);
+    AmountBookViewModel? amountBook;
+    try {
+      amountBook = context.read<AmountBookViewModel>();
+    } catch (_) {
+      amountBook = null;
+    }
+    // Shared cache + optional open Cash Book — before network round-trip.
+    CustomerPaymentListService.removeFromCache(id);
+    amountBook?.removePaymentLocally(id);
+
+    try {
+      final sid = await _sessionId();
+      var cancelled = await FlutterCustomerPaymentApi.actionPayment(
+        sessionId: sid,
+        paymentId: id,
+        action: 'cancel',
+      );
+      if (!cancelled) {
+        cancelled = await OdooRpcHelper.cancelPartnerPayment(sid, id);
+      }
+      if (!cancelled) throw Exception('Cancel failed');
+      _terminalActionDone = true;
+      _syncDebounce?.cancel();
+
+      if (!mounted) return;
+      // Kick live head sync for invoice residuals (UI already updated).
+      if (amountBook != null) {
+        unawaited(
+          amountBook.fetch(context, silent: true, headOnly: true),
+        );
+      }
+      unawaited(LiveDataSync.syncNow());
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Cancel successful')),
+      );
+      Navigator.pop(context, false);
+    } catch (e) {
+      if (!mounted) return;
+      if (amountBook != null) {
+        unawaited(
+          amountBook.fetch(context, silent: true, forceRefresh: true),
+        );
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Cancel failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _runAction({

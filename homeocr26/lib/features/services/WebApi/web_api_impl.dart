@@ -79,6 +79,7 @@ class WebApiImpl implements WebAPI {
   Future<Response> addMedicineQty({
     required Map<String, dynamic> userDetails,
     required String sessionId,
+    Duration timeout = const Duration(seconds: 25),
   }) async {
     print('${AppConfig.baseAppUrl}${EndPoint.addMedicineQty.path}');
     print(userDetails);
@@ -86,7 +87,7 @@ class WebApiImpl implements WebAPI {
       Uri.parse('${AppConfig.baseAppUrl}${EndPoint.addMedicineQty.path}'),
       headers: _authHeaders(sessionId: sessionId),
       body: jsonEncode(userDetails),
-    );
+    ).timeout(timeout);
     return response;
   }
 

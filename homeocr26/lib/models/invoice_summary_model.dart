@@ -28,12 +28,15 @@ class InvoiceLineModel {
     this.hsn,
     this.rack,
     this.stockEntryId,
+    this.stockInHand,
     this.lineUid,
     this.productBarcode,
   });
 
   final int? id;
   final int? stockEntryId;
+  /// Remaining warehouse qty after this invoice line (Laravel `stock_in_hand`).
+  final double? stockInHand;
   /// QR / stock UID used by `add_to_invoice` (`line_uid` from Laravel).
   final String? lineUid;
   final String? productBarcode;
@@ -230,6 +233,13 @@ class InvoiceLineModel {
                   : int.tryParse(
                       '${flat['stock_entry_id'] ?? flat['entry_stock_id']}',
                     ),
+      stockInHand: _num(flat, const [
+        'stock_in_hand',
+        'available_stock',
+        'available_qty',
+        'sellable_qty',
+        'qty_available',
+      ]),
       lineUid: _str(flat, const [
         'line_uid',
         'uid',

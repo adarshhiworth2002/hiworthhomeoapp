@@ -219,9 +219,8 @@ class StockViewModel extends ChangeNotifier {
   List<StockItemModel> get visibleItems {
     final query = searchQuery.trim();
     if (query.isNotEmpty) {
-      final list = List<StockItemModel>.from(_searchHits);
-      _sortList(list, forceName: true);
-      return list;
+      // Keep starts-with → contains ranking from [_rebuildSearchHits].
+      return List<StockItemModel>.from(_searchHits);
     }
     final list = List<StockItemModel>.from(items);
     _sortList(list);
@@ -238,7 +237,16 @@ class StockViewModel extends ChangeNotifier {
       _searchHits = const [];
       return;
     }
-    _searchHits = items.where((item) => _medicinePrefixMatch(item, query)).toList();
+    final hits = items
+        .where((item) => _medicinePrefixMatch(item, query))
+        .toList(growable: true);
+    hits.sort((a, b) {
+      final ra = PrefixSearch.startsWithRank(a.medicineLabel, query);
+      final rb = PrefixSearch.startsWithRank(b.medicineLabel, query);
+      if (ra != rb) return ra.compareTo(rb);
+      return a.medicineLabel.toLowerCase().compareTo(b.medicineLabel.toLowerCase());
+    });
+    _searchHits = hits;
   }
 
   /// Apply stock detail edits to the in-memory list without a full reload.
@@ -679,12 +687,16 @@ class StockViewModel extends ChangeNotifier {
   }
 
   int _merge(List<StockItemModel> page) {
-    final existingIds = items.map((e) => e.stockId).toSet();
+    // Prefer Odoo row id for uniqueness; display number can differ.
+    final existingIds = items
+        .map((e) => e.entryStockId ?? e.stockDisplayId ?? e.stockId)
+        .toSet();
     var added = 0;
     for (final item in _sortedByStockId(page)) {
-      if (!existingIds.contains(item.stockId)) {
+      final key = item.entryStockId ?? item.stockDisplayId ?? item.stockId;
+      if (!existingIds.contains(key)) {
         items.add(item);
-        existingIds.add(item.stockId);
+        existingIds.add(key);
         added++;
       }
     }

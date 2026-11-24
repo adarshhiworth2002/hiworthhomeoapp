@@ -57,19 +57,30 @@ class StockItemModel {
   final double? availableStock;
   final String? expiryColorState;
 
+  /// Sellable qty for this stock entry / batch row (never a product-wide total).
+  /// Prefer `stock` / `item_qty` over `available_stock` — some APIs put the
+  /// medicine total in `available_stock` while `stock`/`item_qty` stay per batch.
+  double? get entrySellableQty => stock ?? itemQty ?? availableStock;
+
   factory StockItemModel.fromJson(Map<String, dynamic> json) {
-    // Website Stock ID on this pharmacy is the `entry.stock` id /
-    // Flutter `stock_id` (e.g. 127955). Do not prefer `stock_display_id`
-    // (an older parallel sequence, e.g. 113063).
+    // Website "Stock Number" / Stock ID column = stock_display_id sequence.
+    // Odoo row id stays in entryStockId for edit/write.
+    final websiteNumber = _asInt(
+      json['stock_display_id'] ??
+          json['display_id'] ??
+          json['stock_number'] ??
+          json['stock_no'],
+    );
     final rowId = _asInt(json['id'] ?? json['stock_entry_id']);
     final listId = _asInt(json['stock_id']);
-    final resolvedDisplayId = listId ?? rowId;
+    final resolvedDisplayId = websiteNumber ?? listId ?? rowId;
     final resolvedEntryId = rowId ?? listId;
 
     return StockItemModel(
       stockDisplayId: resolvedDisplayId,
       entryStockId: resolvedEntryId,
       qrToken: _firstDisplay(json, const [
+        'line_uid',
         'uid',
         'qr_data',
         'product_barcode',
@@ -173,6 +184,41 @@ class StockItemModel {
       gst: gst,
       holdQty: holdQty,
       availableStock: availableStock,
+      expiryColorState: expiryColorState,
+    );
+  }
+
+  /// Adjust warehouse / available qty for this entry after invoice qty changes.
+  StockItemModel withStockDelta(double delta) {
+    if (delta.abs() < 0.0001) return this;
+    double? adj(double? v) {
+      if (v == null) return null;
+      return (v + delta).clamp(0, double.infinity);
+    }
+
+    return StockItemModel(
+      stockDisplayId: stockDisplayId,
+      entryStockId: entryStockId,
+      qrToken: qrToken,
+      stockDate: stockDate,
+      medicine: medicine,
+      potency: potency,
+      packing: packing,
+      company: company,
+      group: group,
+      itemQty: adj(itemQty) ?? itemQty,
+      stock: adj(stock) ?? stock,
+      mrp: mrp,
+      batch: batch,
+      mfd: mfd,
+      exp: exp,
+      expSortRaw: expSortRaw,
+      mfdSortRaw: mfdSortRaw,
+      rack: rack,
+      hsn: hsn,
+      gst: gst,
+      holdQty: holdQty,
+      availableStock: adj(availableStock) ?? availableStock,
       expiryColorState: expiryColorState,
     );
   }

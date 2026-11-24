@@ -25,7 +25,10 @@ class PaymentBookPage extends StatefulWidget {
 class _PaymentBookPageState extends State<PaymentBookPage>
     with LiveRefreshMixin {
   late final PaymentBookViewModel _viewModel;
+  /// Default status selection kept for totals / fallback logic.
+  // ignore: unused_field
   String _statusFilter = 'all';
+  PaymentBookRowStyle? _styleFilter;
 
   @override
   void initState() {
@@ -55,8 +58,22 @@ class _PaymentBookPageState extends State<PaymentBookPage>
   }
 
   List<InvoiceSummaryModel> _statusFiltered(List<InvoiceSummaryModel> source) {
-    if (_statusFilter == 'all') return source;
-    return source
+    var list = source;
+    final style = _styleFilter;
+    if (style != null) {
+      list = list
+          .where(
+            (inv) => PaymentBookColorLegend.matches(
+              inv.paymentBookRowStyle,
+              style,
+            ),
+          )
+          .toList(growable: false);
+      return list;
+    }
+    // Default selection: All.
+    if (_statusFilter == 'all') return list;
+    return list
         .where((inv) => inv.sectionKey == _statusFilter)
         .toList(growable: false);
   }
@@ -143,15 +160,22 @@ class _PaymentBookPageState extends State<PaymentBookPage>
             }
 
             final filtered = _statusFiltered(model.visibleInvoices);
-            final netTotal = _statusFilter == 'all'
-                ? InvoiceSummaryModel.sumTotals(filtered, includeCancel: false)
-                : InvoiceSummaryModel.sumTotals(filtered, includeCancel: true);
-            final netBalance = _statusFilter == 'all'
-                ? InvoiceSummaryModel.sumBalances(filtered, includeCancel: false)
-                : InvoiceSummaryModel.sumBalances(filtered, includeCancel: true);
-            final netCount = _statusFilter == 'all'
-                ? InvoiceSummaryModel.countBills(filtered, includeCancel: false)
-                : filtered.length;
+            final includeCancel = _styleFilter == PaymentBookRowStyle.cancel ||
+                (_styleFilter == null && _statusFilter != 'all');
+            final netTotal = InvoiceSummaryModel.sumTotals(
+              filtered,
+              includeCancel: includeCancel,
+            );
+            final netBalance = InvoiceSummaryModel.sumBalances(
+              filtered,
+              includeCancel: includeCancel,
+            );
+            final netCount = includeCancel
+                ? filtered.length
+                : InvoiceSummaryModel.countBills(
+                    filtered,
+                    includeCancel: false,
+                  );
 
             return Column(
               children: [
@@ -160,16 +184,20 @@ class _PaymentBookPageState extends State<PaymentBookPage>
                     model: model,
                     onClear: () => model.clearFilter(context),
                   ),
+                // Status chips replaced by tappable colour legend.
+                // Padding(
+                //   padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                //   child: InvoiceStatusFilterChips(
+                //     selected: _statusFilter,
+                //     onSelected: (v) => setState(() => _statusFilter = v),
+                //   ),
+                // ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                  child: InvoiceStatusFilterChips(
-                    selected: _statusFilter,
-                    onSelected: (v) => setState(() => _statusFilter = v),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: PaymentBookColorLegend(
+                    selected: _styleFilter,
+                    onSelected: (style) => setState(() => _styleFilter = style),
                   ),
-                ),
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
-                  child: PaymentBookColorLegend(),
                 ),
                 Expanded(
                   child: RefreshIndicator(

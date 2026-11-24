@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../services/invoice_series_filter.dart';
 import '../services/prefix_search.dart';
 import '../../models/net_amount_model.dart';
 import '../../models/payment_book_model.dart';
@@ -285,6 +286,7 @@ class _NetAmountSectionPageState extends State<NetAmountSectionPage>
     with LiveRefreshMixin {
   late final TextEditingController _searchController;
   String _searchQuery = '';
+  PaymentBookRowStyle? _styleFilter;
 
   @override
   void initState() {
@@ -339,17 +341,45 @@ class _NetAmountSectionPageState extends State<NetAmountSectionPage>
               }
             });
           }
-          final rows = model.rowsFor(section).where((row) {
-            return PrefixSearch.matchesAny(
+          // Colour legend overrides default status chips (kept on the VM).
+          final Iterable<NetAmountRow> source;
+          if (_styleFilter != null) {
+            final raw =
+                isGave ? model.youGaveBills : model.youGotInvoices;
+            source = isGave
+                ? raw
+                : raw.where(
+                    (row) => InvoiceSeriesFilter.isArSeries(
+                      invoiceNumber: row.invoiceNumber,
+                      displayNumber: row.displayNumber,
+                      sequencePrefix: row.sequencePrefix,
+                    ),
+                  );
+          } else {
+            source = model.rowsFor(section);
+          }
+          final rows = source.where((row) {
+            if (!PrefixSearch.matchesAny(
               [
                 row.customer,
                 row.supplier,
                 row.displayNumber,
               ],
               _searchQuery,
-            );
+            )) {
+              return false;
+            }
+            if (_styleFilter != null) {
+              return PaymentBookColorLegend.matches(
+                row.toInvoiceSummary(asSupplier: isGave).paymentBookRowStyle,
+                _styleFilter,
+              );
+            }
+            return true;
           }).toList(growable: false);
-          final filterAll = model.isStatusFilterAll;
+          // Default status filters remain (You Got: draft+open, You Gave: all).
+          final filterAll =
+              _styleFilter != null ? true : model.isStatusFilterAll;
           final visibleTotal = filterAll
               ? rows.fold<double>(0, (sum, row) {
                   if (row.sectionKey == 'cancel') return sum;
@@ -378,6 +408,8 @@ class _NetAmountSectionPageState extends State<NetAmountSectionPage>
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
                 child: PaymentBookColorLegend(
+                  selected: _styleFilter,
+                  onSelected: (style) => setState(() => _styleFilter = style),
                   hideStyles: isGave
                       ? const {
                           PaymentBookRowStyle.creditOpen,
@@ -393,17 +425,19 @@ class _NetAmountSectionPageState extends State<NetAmountSectionPage>
                       : const {},
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: InvoiceStatusFilterChips(
-                  selectedKeys: model.statusFilters,
-                  onSelected: model.setStatusFilter,
-                  hideKeys: isGave ? const {'open', 'cancel'} : const {'cancel'},
-                  labelOverrides: isGave
-                      ? const {'draft': 'Pending'}
-                      : const {},
-                ),
-              ),
+              // Status chips replaced by tappable colour legend.
+              // Default statusFilters (You Got: draft+open, You Gave: all) kept.
+              // Padding(
+              //   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              //   child: InvoiceStatusFilterChips(
+              //     selectedKeys: model.statusFilters,
+              //     onSelected: model.setStatusFilter,
+              //     hideKeys: isGave ? const {'open', 'cancel'} : const {'cancel'},
+              //     labelOverrides: isGave
+              //         ? const {'draft': 'Pending'}
+              //         : const {},
+              //   ),
+              // ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                 child: Text(

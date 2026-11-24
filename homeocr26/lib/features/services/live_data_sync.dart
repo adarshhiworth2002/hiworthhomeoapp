@@ -15,9 +15,19 @@ class LiveDataSync {
   static AppLifecycleListener? _lifecycle;
   static bool _running = false;
   static bool _syncing = false;
+  static int _pauseDepth = 0;
   static Future<void> Function()? _onSync;
 
   static bool get isRunning => _running;
+
+  /// Nested-safe pause (e.g. while editing / saving an invoice).
+  static void pause() => _pauseDepth++;
+
+  static void resume() {
+    if (_pauseDepth > 0) _pauseDepth--;
+  }
+
+  static bool get isPaused => _pauseDepth > 0;
 
   /// Start foreground polling + resume sync. Safe to call multiple times.
   static void start({required Future<void> Function() onSync}) {
@@ -54,7 +64,7 @@ class LiveDataSync {
 
   static Future<void> syncNow() async {
     final sync = _onSync;
-    if (sync == null || _syncing) return;
+    if (sync == null || _syncing || _pauseDepth > 0) return;
     _syncing = true;
     try {
       await sync();
