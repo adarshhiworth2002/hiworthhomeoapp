@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="splash_background">#FF1A1A1A</color>
-    <color name="splash_black_soft">#FF2A2A2A</color>
-    <color name="splash_orange_deep">#FFC45F1A</color>
-    <color name="splash_accent">#FFE07A2F</color>
-    <color name="splash_icon_circle">#FF2C2C2C</color>
+    <color name="splash_background">#FF063A4A</color>
+    <color name="splash_blue_deep">#FF0096C7</color>
+    <color name="splash_green_deep">#FF2F9A37</color>
+    <!-- Kept for any leftover references -->
+    <color name="splash_black_soft">#FF0096C7</color>
+    <color name="splash_orange_deep">#FF2F9A37</color>
+    <color name="splash_accent">#FF0096C7</color>
+    <color name="splash_icon_circle">#FF063A4A</color>
 </resources>

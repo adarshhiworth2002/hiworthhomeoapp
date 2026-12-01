@@ -1,3 +1,5 @@
+import '../features/services/stock_date_parser.dart';
+
 class StockItemModel {
   const StockItemModel({
     this.stockDisplayId,
@@ -130,8 +132,14 @@ class StockItemModel {
       ),
       mrp: _asDouble(json['mrp'] ?? json['mrp_price'] ?? json['price_mrp']),
       batch: _display(json['batch'] ?? json['batch_no'] ?? json['lot_no']),
-      mfd: _display(json['mfd_date'] ?? json['mfd'] ?? json['manufacturing_date'] ?? json['manufacture_date'] ?? json['manuf_date']),
-      exp: _display(
+      mfd: _monthYear(
+        json['mfd_date'] ??
+            json['mfd'] ??
+            json['manufacturing_date'] ??
+            json['manufacture_date'] ??
+            json['manuf_date'],
+      ),
+      exp: _monthYear(
         json['exp_date_display'] ??
             json['exp_date'] ??
             json['exp'] ??
@@ -364,6 +372,13 @@ class StockItemModel {
     final text = value.toString().trim();
     if (text.isEmpty || text == 'false') return null;
     return text;
+  }
+
+  /// Pharmacy stock UI shows MFD/EXP as `MM/yyyy` only.
+  static String? _monthYear(dynamic value) {
+    final raw = _display(value);
+    if (raw == null) return null;
+    return StockDateParser.toMonthYearDisplay(raw) ?? raw;
   }
 
   static int? _asInt(dynamic value) {

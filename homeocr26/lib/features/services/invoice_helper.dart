@@ -64,6 +64,58 @@ class InvoiceHelper {
     return nextInvoiceNumber(numList, date);
   }
 
+  /// Leading series letter for pharmacy bills (`A`, `R`, …).
+  static String? seriesLetter(String? raw) {
+    final t = (raw ?? '').trim().toUpperCase();
+    if (t.isEmpty) return null;
+    final token = t.split(RegExp(r'[\s]')).first.split('-').first.trim();
+    final m = RegExp(r'^([A-Z]+)').firstMatch(token);
+    final letter = m?.group(1);
+    if (letter == null || letter.isEmpty) return null;
+    return letter;
+  }
+
+  /// Next number in a fixed series (`A` → `A0013`, `R` → `R1010`).
+  ///
+  /// Only considers [numbers] that already use [series]. When none exist,
+  /// starts that series at `001`.
+  ///
+  /// Uses the **highest numeric value** in the series (not highest record id),
+  /// so draft R1037 still yields R1038 even if an older id has a lower number.
+  static String nextInSeries({
+    required String series,
+    required Iterable<int?> ids,
+    required Iterable<String> numbers,
+    DateTime? date,
+    int pad = 4,
+  }) {
+    final want = series.trim().toUpperCase();
+    if (want.isEmpty) {
+      return nextFromLatest(ids: ids, numbers: numbers, date: date);
+    }
+    final numList = numbers.toList(growable: false);
+    var maxN = 0;
+    var maxPad = pad;
+    var found = false;
+    for (final raw in numList) {
+      final number = raw.trim();
+      if (isPlaceholderNumber(number)) continue;
+      if (seriesLetter(number) != want) continue;
+      final digits = RegExp(r'(\d+)\s*$').firstMatch(number)?.group(1);
+      if (digits == null) continue;
+      final n = int.tryParse(digits) ?? 0;
+      if (digits.length > maxPad) maxPad = digits.length;
+      if (!found || n > maxN) {
+        maxN = n;
+        found = true;
+      }
+    }
+    if (!found) {
+      return '$want${(1).toString().padLeft(maxPad, '0')}';
+    }
+    return '$want${(maxN + 1).toString().padLeft(maxPad, '0')}';
+  }
+
   static String prefixFromFull(String? full) {
     if (full == null || full.trim().isEmpty) return '';
     final parts = full.split('/');

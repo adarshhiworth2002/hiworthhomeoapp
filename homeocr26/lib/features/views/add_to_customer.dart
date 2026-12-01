@@ -15,6 +15,7 @@ import '../services/invoice_helper.dart';
 import '../services/label_ocr_service.dart';
 import '../services/live_data_sync.dart';
 import '../services/scan_feedback.dart';
+import '../services/stock_date_parser.dart';
 import 'label_camera_page.dart';
 import 'label_text_select_page.dart';
 import '../widgets/show_dialog_custom.dart';
@@ -795,9 +796,23 @@ class _AddToCustomerPageState extends State<AddToCustomerPage> {
                 const Divider(color: sectionTextMuted),
                 _rowItem("Company", model.qrResponse?.result?.data?.company??"", icon: Icons.location_city),
                 const Divider(color: sectionTextMuted),
-                _rowItem("MFD", model.qrResponse?.result?.data?.mfd??"", icon: Icons.event),
+                _rowItem(
+                  "MFD",
+                  StockDateParser.toMonthYearDisplay(
+                        model.qrResponse?.result?.data?.mfd,
+                      ) ??
+                      (model.qrResponse?.result?.data?.mfd ?? ''),
+                  icon: Icons.event,
+                ),
                 const Divider(color: sectionTextMuted),
-                _rowItem("Expiry", model.qrResponse?.result?.data?.expiry??"", icon: Icons.calendar_today),
+                _rowItem(
+                  "Expiry",
+                  StockDateParser.toMonthYearDisplay(
+                        model.qrResponse?.result?.data?.expiry,
+                      ) ??
+                      (model.qrResponse?.result?.data?.expiry ?? ''),
+                  icon: Icons.calendar_today,
+                ),
                 const Divider(color: sectionTextMuted),
                 _rowItem(
                   "Stock Quantity",

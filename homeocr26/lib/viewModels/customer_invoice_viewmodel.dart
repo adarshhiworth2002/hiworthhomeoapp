@@ -85,10 +85,19 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
         byId[id] = patched;
         changed = true;
       } else {
+        // PB polls often send cash + 0 balance for credit drafts — absorb
+        // without overwriting colour-driving catalog fields.
         final merged = PaymentHistoryService.withTrustedTotals(
-          existing.mergedWith(patched),
+          existing.absorbingPaymentBookRow(patched),
         );
-        if (!identical(merged, existing)) {
+        if (merged.paymentMode != existing.paymentMode ||
+            merged.balance != existing.balance ||
+            merged.total != existing.total ||
+            merged.status != existing.status ||
+            merged.moveState != existing.moveState ||
+            merged.customer != existing.customer ||
+            merged.isCreditCustomer != existing.isCreditCustomer ||
+            merged.paymentState != existing.paymentState) {
           byId[id] = merged;
           changed = true;
         }
@@ -333,7 +342,8 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
         return;
       }
 
-      _catalog = PaymentHistoryService.applyTrustedToList(
+      final priorShared = List<InvoiceSummaryModel>.from(_sharedCatalog);
+      final incoming = PaymentHistoryService.applyTrustedToList(
         await _loadCatalogFromApi(
           sessionId: loginModel.sessionId!,
           login: loginModel.loginEmail,
@@ -342,11 +352,45 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
           forceRefresh: forceRefresh,
         ),
       );
-      _catalogLoadedAt = DateTime.now();
-      _sharedCatalog = List<InvoiceSummaryModel>.from(_catalog);
-      _sharedCatalogLoadedAt = _catalogLoadedAt;
+      // Keep Credit Unpaid/Paid modes from the prior catalog / local upserts.
+      // get_customer_invoice_list often omits payment_mode and would blank the
+      // colour filter until a slow Payment Book scrape finished.
+      _sharedCatalog = _mergeCatalogPreservingColour(priorShared, incoming);
+      _sharedCatalogLoadedAt = DateTime.now();
+      _catalogLoadedAt = _sharedCatalogLoadedAt;
+      _mergePaymentBookIntoSharedCatalog();
+      _catalog = List<InvoiceSummaryModel>.from(_sharedCatalog);
       items = _filterCatalog(selectedState);
       error = '';
+      loading = false;
+      _notify();
+
+      // Upgrade colour styles from Payment Book in the background — do not
+      // block Credit Unpaid / Credit Paid filtration on that round-trip.
+      if (forceRefresh) {
+        final sessionId = loginModel.sessionId!;
+        unawaited(() async {
+          final today = _formatApiDate(PaymentBookFilter.todayDate());
+          try {
+            await PaymentBookService.fetch(
+              sessionId: sessionId,
+              dateFrom: today,
+              dateTo: today,
+              forceRefresh: true,
+            );
+          } catch (e, s) {
+            if (kDebugMode) {
+              debugPrint('CustomerInvoice PB merge fetch: $e\n$s');
+            }
+            return;
+          }
+          if (_disposed) return;
+          _mergePaymentBookIntoSharedCatalog();
+          _catalog = List<InvoiceSummaryModel>.from(_sharedCatalog);
+          items = _filterCatalog(selectedState);
+          _notify();
+        }());
+      }
     } catch (e, s) {
       if (kDebugMode) debugPrint('$e\n$s');
       if (!shown) {
@@ -356,6 +400,31 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
       loading = false;
       _notify();
     }
+  }
+
+  /// Union list-API rows with prior catalog, keeping colour-driving fields
+  /// (payment_mode / credit / balance) when the list payload is thin.
+  static List<InvoiceSummaryModel> _mergeCatalogPreservingColour(
+    List<InvoiceSummaryModel> prior,
+    List<InvoiceSummaryModel> incoming,
+  ) {
+    final byId = <int, InvoiceSummaryModel>{};
+    for (final inv in incoming) {
+      final id = inv.id;
+      if (id != null && id > 0) byId[id] = inv;
+    }
+    for (final old in prior) {
+      final id = old.id;
+      if (id == null || id <= 0) continue;
+      final next = byId[id];
+      if (next == null) {
+        // Local upsert / draft not yet on the list API page.
+        byId[id] = old;
+      } else {
+        byId[id] = old.absorbingPaymentBookRow(next);
+      }
+    }
+    return byId.values.toList(growable: false);
   }
 
   void _notify() {
@@ -425,11 +494,18 @@ class CustomerInvoiceViewModel extends ChangeNotifier {
         )
         .toList();
 
+    // Match the website: keep numbered drafts (e.g. R1034) even when customer /
+    // amount are still blank. Only hide cancelled rows outside the Cancel tab.
+    list = list.where((inv) {
+      if (state != 'cancel' && inv.sectionKey == 'cancel') return false;
+      return true;
+    }).toList();
+
     list.sort((a, b) {
-      final da = a.invoiceDate ?? '';
-      final db = b.invoiceDate ?? '';
-      final byDate = db.compareTo(da);
-      if (byDate != 0) return byDate;
+      final ca = (a.createdAt ?? a.invoiceDate ?? '').trim();
+      final cb = (b.createdAt ?? b.invoiceDate ?? '').trim();
+      final byCreated = cb.compareTo(ca);
+      if (byCreated != 0) return byCreated;
       return b.displayNumber.compareTo(a.displayNumber);
     });
     return list;

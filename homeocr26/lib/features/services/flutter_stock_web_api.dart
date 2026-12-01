@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,7 +27,7 @@ class FlutterStockWebApi {
   static DateTime? _cachedCookiesAt;
   static const Duration _cookieTtl = Duration(minutes: 25);
 
-  static Future<Map<String, int>>? _optionsInFlight;
+  static Future<void> _optionsLock = Future<void>.value();
   static Map<String, int>? _cachedOptions;
   static DateTime? _cachedOptionsAt;
   static const Duration _optionsTtl = Duration(minutes: 10);
@@ -71,7 +72,8 @@ class FlutterStockWebApi {
         return null;
       }
 
-      final ids = await _resolveAllMasterIds(
+      // Resolve masters and load the create form in parallel.
+      final idsFuture = _resolveAllMasterIds(
         client: client,
         base: base,
         cookies: cookies,
@@ -83,7 +85,17 @@ class FlutterStockWebApi {
         group: group,
         rack: rack,
         createMissing: true,
+        rejectName: password,
       );
+      final createGetFuture = _request(
+        client,
+        method: 'GET',
+        uri: Uri.parse('$base/stock/stock-ins/create'),
+        cookies: cookies,
+        bearerToken: bearer,
+        referer: '$base/stock/stock-ins',
+      );
+      final ids = await idsFuture;
       final medicineId = ids['medicine_id'];
       if (medicineId == null || medicineId <= 0) {
         if (kDebugMode) {
@@ -92,14 +104,7 @@ class FlutterStockWebApi {
         return null;
       }
 
-      final createGet = await _request(
-        client,
-        method: 'GET',
-        uri: Uri.parse('$base/stock/stock-ins/create'),
-        cookies: cookies,
-        bearerToken: bearer,
-        referer: '$base/stock/stock-ins',
-      );
+      final createGet = await createGetFuture;
       final createHtml = await createGet.transform(utf8.decoder).join();
       _storeCookies(cookies, createGet.cookies, createGet.headers);
       if (_isLoginRedirect(createGet.statusCode, _locationOf(createGet, createHtml), createHtml)) {
@@ -114,6 +119,11 @@ class FlutterStockWebApi {
       }
 
       final qtyVal = qty ?? 0;
+      final potencyId = ids['potency_id'];
+      final packingId = ids['packing_id'];
+      final companyId = ids['company_id'];
+      final groupId = ids['group_id'];
+      final rackId = ids['rack_id'];
       final form = <String, String>{
         '_token': token,
         'action': 'stock_in',
@@ -121,11 +131,21 @@ class FlutterStockWebApi {
         'stock_location_id': '$stockLocationId',
         'remarks': '',
         'lines[0][medicine_id]': '$medicineId',
-        'lines[0][potency_id]': _idOrEmpty(ids['potency_id']),
-        'lines[0][packing_id]': _idOrEmpty(ids['packing_id']),
-        'lines[0][company_id]': _idOrEmpty(ids['company_id']),
-        'lines[0][group_id]': _idOrEmpty(ids['group_id']),
-        'lines[0][rack_id]': _idOrEmpty(ids['rack_id']),
+        // Send resolved master ids (create-if-missing) so website shows them.
+        'lines[0][potency_id]': _idOrEmpty(potencyId),
+        'lines[0][packing_id]': _idOrEmpty(packingId),
+        'lines[0][company_id]': _idOrEmpty(companyId),
+        'lines[0][group_id]': _idOrEmpty(groupId),
+        'lines[0][rack_id]': _idOrEmpty(rackId),
+        // Some builds also read free-text name fields on stock-in lines.
+        if ((potency ?? '').trim().isNotEmpty)
+          'lines[0][potency]': potency!.trim(),
+        if ((packing ?? '').trim().isNotEmpty)
+          'lines[0][packing]': packing!.trim(),
+        if ((company ?? '').trim().isNotEmpty)
+          'lines[0][company]': company!.trim(),
+        if ((group ?? '').trim().isNotEmpty) 'lines[0][group]': group!.trim(),
+        if ((rack ?? '').trim().isNotEmpty) 'lines[0][rack]': rack!.trim(),
         'lines[0][batch]': (batch ?? '').trim(),
         'lines[0][qty]': _numStr(qtyVal),
         'lines[0][mrp]': _numStr(mrp ?? 0),
@@ -173,63 +193,50 @@ class FlutterStockWebApi {
         );
       }
 
-      // Redirect is usually /stock/stock-ins/{docId} — that is the stock-in
-      // document id, NOT the website stock number / entry id (e.g. 25747).
-      // Only trust /stock/entries/{id}; otherwise resolve from entries list.
+      // Redirect is usually /stock/stock-ins/{docId} — not the stock number.
+      // Prefer entries URL when present; otherwise return immediately so save
+      // is not blocked on a list scrape (list refresh picks up the new row).
       final fromEntriesLoc = _entryIdFromEntriesLocation(loc);
-      StockItemModel? found = fromEntriesLoc == null
-          ? null
-          : StockItemModel(
-              entryStockId: fromEntriesLoc,
-              stockDisplayId: fromEntriesLoc,
-              medicine: med,
-            );
-      found ??= await _findNewestEntryOnList(
-        client: client,
-        base: base,
-        cookies: cookies,
-        bearerToken: bearer,
-        medicine: med,
-      );
-      // Brief retries — list can lag a moment after POST.
-      for (var i = 0; i < 3 && found == null; i++) {
-        await Future<void>.delayed(Duration(milliseconds: 400 * (i + 1)));
-        found = await _findNewestEntryOnList(
-          client: client,
-          base: base,
-          cookies: cookies,
-          bearerToken: bearer,
+      final mfdOut = StockDateParser.toMonthYearDisplay(mfd) ?? _emptyToNull(mfd);
+      final expOut = StockDateParser.toMonthYearDisplay(exp) ?? _emptyToNull(exp);
+      if (fromEntriesLoc != null) {
+        return StockItemModel(
+          entryStockId: fromEntriesLoc,
+          stockDisplayId: fromEntriesLoc,
           medicine: med,
+          potency: _emptyToNull(potency),
+          packing: _emptyToNull(packing),
+          company: _emptyToNull(company),
+          group: _emptyToNull(group),
+          batch: _emptyToNull(batch),
+          mfd: mfdOut,
+          exp: expOut,
+          rack: _emptyToNull(rack),
+          hsn: _emptyToNull(hsn),
+          itemQty: qty,
+          stock: qty,
+          mrp: mrp,
+          gst: gst,
+          stockDate: CalendarDate.ymd(),
         );
       }
 
-      if (found == null) {
-        if (kDebugMode) {
-          debugPrint(
-            'FlutterStockWebApi.create: could not resolve website stock number',
-          );
-        }
-        return null;
-      }
-
       return StockItemModel(
-        entryStockId: found.entryStockId,
-        stockDisplayId: found.stockDisplayId ?? found.entryStockId,
         medicine: med,
         potency: _emptyToNull(potency),
         packing: _emptyToNull(packing),
         company: _emptyToNull(company),
         group: _emptyToNull(group),
         batch: _emptyToNull(batch),
-        mfd: _emptyToNull(mfd),
-        exp: _emptyToNull(exp),
+        mfd: mfdOut,
+        exp: expOut,
         rack: _emptyToNull(rack),
         hsn: _emptyToNull(hsn),
         itemQty: qty,
         stock: qty,
         mrp: mrp,
         gst: gst,
-        stockDate: found.stockDate ?? CalendarDate.ymd(),
+        stockDate: CalendarDate.ymd(),
       );
     } catch (e, s) {
       if (kDebugMode) debugPrint('FlutterStockWebApi.create: $e\n$s');
@@ -283,7 +290,21 @@ class FlutterStockWebApi {
       }
 
       final editUri = Uri.parse('$base/stock/entries/$entryStockId/edit');
-      final editGet = await _request(
+      final idsFuture = _resolveAllMasterIds(
+        client: client,
+        base: base,
+        cookies: cookies,
+        bearerToken: bearer,
+        medicine: med,
+        potency: potency,
+        packing: packing,
+        company: company,
+        group: group,
+        rack: rack,
+        createMissing: true,
+        rejectName: password,
+      );
+      final editGetFuture = _request(
         client,
         method: 'GET',
         uri: editUri,
@@ -291,6 +312,8 @@ class FlutterStockWebApi {
         bearerToken: bearer,
         referer: '$base/stock/entries',
       );
+      final ids = await idsFuture;
+      final editGet = await editGetFuture;
       final editHtml = await editGet.transform(utf8.decoder).join();
       _storeCookies(cookies, editGet.cookies, editGet.headers);
       if (editGet.statusCode == 404 ||
@@ -312,20 +335,6 @@ class FlutterStockWebApi {
         if (kDebugMode) debugPrint('FlutterStockWebApi.update: no CSRF');
         return false;
       }
-
-      final ids = await _resolveAllMasterIds(
-        client: client,
-        base: base,
-        cookies: cookies,
-        bearerToken: bearer,
-        medicine: med,
-        potency: potency,
-        packing: packing,
-        company: company,
-        group: group,
-        rack: rack,
-        createMissing: true,
-      );
       final medicineId = ids['medicine_id'];
       if (medicineId == null || medicineId <= 0) {
         if (kDebugMode) {
@@ -391,6 +400,61 @@ class FlutterStockWebApi {
     } catch (e, s) {
       if (kDebugMode) debugPrint('FlutterStockWebApi.update: $e\n$s');
       return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Resolve (and create if missing) medicine / potency / pack / company /
+  /// group / rack master ids for free-text invoice lines.
+  static Future<Map<String, int>> resolveMasterIds({
+    required String email,
+    required String password,
+    String? apiToken,
+    required String medicine,
+    String? potency,
+    String? packing,
+    String? company,
+    String? group,
+    String? rack,
+    bool createMissing = true,
+  }) async {
+    final med = medicine.trim();
+    if (med.isEmpty) return const {};
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 30);
+    try {
+      final base = _base();
+      if (base.isEmpty) return const {};
+      final bearer = (apiToken ?? AuthSessionStore.currentApiToken).trim();
+      final cookies = await _cookies(
+        client: client,
+        base: base,
+        email: email.trim(),
+        password: password,
+        bearerToken: bearer,
+      );
+      if (cookies == null || cookies.isEmpty) return const {};
+      // Must await before finally closes the client — otherwise master
+      // option fetches hit "Bad state: Client is closed" and Save fails.
+      return await _resolveAllMasterIds(
+        client: client,
+        base: base,
+        cookies: cookies,
+        bearerToken: bearer,
+        medicine: med,
+        potency: potency,
+        packing: packing,
+        company: company,
+        group: group,
+        rack: rack,
+        createMissing: createMissing,
+        rejectName: password,
+      );
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('FlutterStockWebApi.resolveMasterIds: $e');
+      }
+      return const {};
     } finally {
       client.close(force: true);
     }
@@ -465,8 +529,27 @@ class FlutterStockWebApi {
     String? group,
     String? rack,
     required bool createMissing,
+    String? rejectName,
   }) async {
     final out = <String, int>{};
+    final reject = (rejectName ?? '').trim();
+
+    // One batched options fetch for every master we might need.
+    final prefetchPaths = <String>[
+      '/masters/options/medicines',
+      if ((potency ?? '').trim().isNotEmpty) '/masters/options/potencies',
+      if ((packing ?? '').trim().isNotEmpty) '/masters/options/packings',
+      if ((company ?? '').trim().isNotEmpty) '/masters/options/companies',
+      if ((group ?? '').trim().isNotEmpty) '/masters/options/groups',
+      if ((rack ?? '').trim().isNotEmpty) '/masters/options/racks',
+    ];
+    await _optionsMapForPaths(
+      client: client,
+      base: base,
+      cookies: cookies,
+      bearerToken: bearerToken,
+      paths: prefetchPaths,
+    );
 
     Future<void> resolve({
       required String key,
@@ -478,6 +561,15 @@ class FlutterStockWebApi {
     }) async {
       final n = (name ?? '').trim();
       if (n.isEmpty) return;
+      // Autofill often dumps the login password into master pickers.
+      if (reject.isNotEmpty && _normMaster(n) == _normMaster(reject)) {
+        if (kDebugMode) {
+          debugPrint(
+            'FlutterStockWebApi: skipping $key — name matches login password',
+          );
+        }
+        return;
+      }
       final id = await _resolveOrCreateMasterId(
         client: client,
         base: base,
@@ -489,9 +581,16 @@ class FlutterStockWebApi {
         createMissing: createMissing || required,
         extraCreateFields: extraCreateFields,
       );
-      if (id != null && id > 0) out[key] = id;
+      if (id != null && id > 0) {
+        out[key] = id;
+      } else if (kDebugMode) {
+        debugPrint(
+          'FlutterStockWebApi: could not resolve $key for "$n"',
+        );
+      }
     }
 
+    // Medicine first (required), then the rest in parallel.
     await resolve(
       key: 'medicine_id',
       optionsPath: '/masters/options/medicines',
@@ -505,49 +604,63 @@ class FlutterStockWebApi {
         'is_available': '1',
       },
     );
-    await resolve(
-      key: 'potency_id',
-      optionsPath: '/masters/options/potencies',
-      createPath: '/masters/potencies',
-      name: potency,
-    );
-    await resolve(
-      key: 'packing_id',
-      optionsPath: '/masters/options/packings',
-      createPath: '/masters/packings',
-      name: packing,
-    );
-    await resolve(
-      key: 'company_id',
-      optionsPath: '/masters/options/companies',
-      createPath: '/masters/companies',
-      name: company,
-    );
-    await resolve(
-      key: 'group_id',
-      optionsPath: '/masters/options/groups',
-      createPath: '/masters/groups',
-      name: group,
-      extraCreateFields: (n) => {
-        'name': n,
-        'type': 'product',
-        'active_tab': 'general',
-        'tax': '',
-        'hsn': '',
-      },
-    );
-    await resolve(
-      key: 'rack_id',
-      optionsPath: '/masters/options/racks',
-      createPath: '/masters/racks',
-      name: rack,
-      extraCreateFields: (n) => {
-        'name': n,
-        'position': '',
-      },
-    );
+    await Future.wait([
+      resolve(
+        key: 'potency_id',
+        optionsPath: '/masters/options/potencies',
+        createPath: '/masters/potencies',
+        name: potency,
+      ),
+      resolve(
+        key: 'packing_id',
+        optionsPath: '/masters/options/packings',
+        createPath: '/masters/packings',
+        name: packing,
+      ),
+      resolve(
+        key: 'company_id',
+        optionsPath: '/masters/options/companies',
+        createPath: '/masters/companies',
+        name: company,
+      ),
+      resolve(
+        key: 'group_id',
+        optionsPath: '/masters/options/groups',
+        createPath: '/masters/groups',
+        name: group,
+        // Website form: type is rate|mrp (not product); tax select is required.
+        extraCreateFields: (n) => {
+          'name': n,
+          'type': 'mrp',
+          'active_tab': 'group_link',
+          'tax': '5',
+          'hsn': '',
+        },
+      ),
+      resolve(
+        key: 'rack_id',
+        optionsPath: '/masters/options/racks',
+        createPath: '/masters/racks',
+        name: rack,
+        extraCreateFields: (n) => {
+          'name': n,
+          'position': '',
+        },
+      ),
+    ]);
+    if (kDebugMode) {
+      debugPrint(
+        'FlutterStockWebApi: resolved masters '
+        'med=${out['medicine_id']} pot=${out['potency_id']} '
+        'pack=${out['packing_id']} co=${out['company_id']} '
+        'grp=${out['group_id']} rack=${out['rack_id']}',
+      );
+    }
     return out;
   }
+
+  static String _normMaster(String raw) =>
+      raw.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
   static Future<int?> _resolveOrCreateMasterId({
     required HttpClient client,
@@ -560,38 +673,46 @@ class FlutterStockWebApi {
     required bool createMissing,
     Map<String, String> Function(String n)? extraCreateFields,
   }) async {
-    final map = await _optionsMap(
+    final map = await _optionsMapForPaths(
       client: client,
       base: base,
       cookies: cookies,
       bearerToken: bearerToken,
+      paths: [optionsPath],
     );
-    final cacheKey = '${optionsPath.toLowerCase()}|${name.toLowerCase()}';
+    final lower = _normMaster(name);
+    final cacheKey = '${optionsPath.toLowerCase()}|$lower';
     final cached = map[cacheKey];
     if (cached != null && cached > 0) return cached;
 
-    final items = await _fetchOptions(
-      client: client,
-      base: base,
-      cookies: cookies,
-      bearerToken: bearerToken,
-      path: optionsPath,
-    );
-    final lower = name.toLowerCase();
-    for (final item in items) {
-      if (item.name.toLowerCase() == lower && item.id != null && item.id! > 0) {
-        map[cacheKey] = item.id!;
-        return item.id;
+    // Exact / fuzzy match against this path only (no extra HTTP).
+    final prefix = '${optionsPath.toLowerCase()}|';
+    int? startsWithId;
+    int? containsId;
+    for (final e in map.entries) {
+      if (!e.key.startsWith(prefix) || e.value <= 0) continue;
+      final optName = e.key.substring(prefix.length);
+      if (optName == lower) {
+        map[cacheKey] = e.value;
+        return e.value;
+      }
+      if (startsWithId == null &&
+          (optName.startsWith(lower) || lower.startsWith(optName))) {
+        startsWithId = e.value;
+      }
+      if (containsId == null &&
+          (optName.contains(lower) || lower.contains(optName)) &&
+          lower.length >= 2) {
+        containsId = e.value;
       }
     }
-    // Starts-with fallback (short unique names).
-    for (final item in items) {
-      if (item.name.toLowerCase().startsWith(lower) &&
-          item.id != null &&
-          item.id! > 0) {
-        map[cacheKey] = item.id!;
-        return item.id;
-      }
+    if (startsWithId != null) {
+      map[cacheKey] = startsWithId;
+      return startsWithId;
+    }
+    if (containsId != null) {
+      map[cacheKey] = containsId;
+      return containsId;
     }
 
     if (!createMissing) return null;
@@ -664,13 +785,42 @@ class FlutterStockWebApi {
       }
       if (post.statusCode < 200 || post.statusCode >= 400) return null;
 
-      // Invalidate options cache so next resolve sees the new row.
-      _cachedOptions = null;
-      _cachedOptionsAt = null;
-      _optionsInFlight = null;
+      // Validation failure often 302s back to .../create — do not treat as ok.
+      final locLower = (loc ?? '').toLowerCase();
+      if (locLower.contains('/create')) {
+        if (kDebugMode) {
+          debugPrint(
+            'FlutterStockWebApi.createMaster rejected (redirect to create) '
+            '$createPath "$name"',
+          );
+        }
+        return null;
+      }
 
       final fromLoc = _idFromMasterLocation(loc);
-      if (fromLoc != null) return fromLoc;
+      if (fromLoc != null) {
+        // Patch TTL cache instead of wiping (avoids refetching all masters).
+        final map = Map<String, int>.from(_cachedOptions ?? const {});
+        final optPath = createPath.contains('medicines')
+            ? '/masters/options/medicines'
+            : createPath.contains('potencies')
+                ? '/masters/options/potencies'
+                : createPath.contains('packings')
+                    ? '/masters/options/packings'
+                    : createPath.contains('companies')
+                        ? '/masters/options/companies'
+                        : createPath.contains('groups')
+                            ? '/masters/options/groups'
+                            : createPath.contains('racks')
+                                ? '/masters/options/racks'
+                                : null;
+        if (optPath != null) {
+          map['${optPath.toLowerCase()}|${_normMaster(name)}'] = fromLoc;
+          _cachedOptions = map;
+          _cachedOptionsAt = DateTime.now();
+        }
+        return fromLoc;
+      }
 
       // Re-fetch options and match by name.
       final path = createPath.contains('medicines')
@@ -694,9 +844,11 @@ class FlutterStockWebApi {
         bearerToken: bearerToken,
         path: path,
       );
-      final lower = name.trim().toLowerCase();
+      final lower = _normMaster(name);
       for (final item in items) {
-        if (item.name.toLowerCase() == lower && item.id != null) return item.id;
+        if (_normMaster(item.name) == lower && item.id != null) {
+          return item.id;
+        }
       }
       return null;
     } catch (e) {
@@ -705,53 +857,79 @@ class FlutterStockWebApi {
     }
   }
 
-  static Future<Map<String, int>> _optionsMap({
+  /// Fetch only the requested option paths and merge into the TTL cache.
+  static Future<Map<String, int>> _optionsMapForPaths({
     required HttpClient client,
     required String base,
     required Map<String, String> cookies,
     required String bearerToken,
+    required List<String> paths,
   }) async {
-    final now = DateTime.now();
-    if (_cachedOptions != null &&
-        _cachedOptionsAt != null &&
-        now.difference(_cachedOptionsAt!) < _optionsTtl) {
-      return _cachedOptions!;
+    Future<T> withOptionsLock<T>(Future<T> Function() body) async {
+      final gate = Completer<void>();
+      final previous = _optionsLock;
+      _optionsLock = gate.future;
+      await previous;
+      try {
+        return await body();
+      } finally {
+        gate.complete();
+      }
     }
-    final inFlight = _optionsInFlight;
-    if (inFlight != null) return inFlight;
 
-    final future = () async {
-      final map = <String, int>{};
-      for (final path in const [
-        '/masters/options/medicines',
-        '/masters/options/potencies',
-        '/masters/options/packings',
-        '/masters/options/companies',
-        '/masters/options/groups',
-        '/masters/options/racks',
-      ]) {
-        final items = await _fetchOptions(
+    final planned = await withOptionsLock(() async {
+      final now = DateTime.now();
+      final cacheFresh = _cachedOptions != null &&
+          _cachedOptionsAt != null &&
+          now.difference(_cachedOptionsAt!) < _optionsTtl;
+      final map = cacheFresh
+          ? Map<String, int>.from(_cachedOptions!)
+          : <String, int>{};
+
+      final missing = <String>[];
+      for (final path in paths) {
+        final prefix = '${path.toLowerCase()}|';
+        final hasAny = map.keys.any((k) => k.startsWith(prefix));
+        if (!hasAny) missing.add(path);
+      }
+      if (missing.isEmpty) {
+        _cachedOptions = map;
+        _cachedOptionsAt ??= now;
+      }
+      return (map: map, missing: missing, hit: missing.isEmpty);
+    });
+    if (planned.hit) return planned.map;
+
+    // Fetch outside the lock so parallel master resolves can overlap.
+    final chunks = await Future.wait([
+      for (final path in planned.missing)
+        _fetchOptions(
           client: client,
           base: base,
           cookies: cookies,
           bearerToken: bearerToken,
           path: path,
-        );
-        for (final item in items) {
+        ),
+    ]);
+
+    return withOptionsLock(() async {
+      final map = Map<String, int>.from(_cachedOptions ?? planned.map);
+      for (var i = 0; i < planned.missing.length; i++) {
+        final path = planned.missing[i];
+        final prefix = '${path.toLowerCase()}|';
+        for (final item in chunks[i]) {
           if (item.id == null || item.id! <= 0) continue;
-          map['${path.toLowerCase()}|${item.name.toLowerCase()}'] = item.id!;
+          map['$prefix${_normMaster(item.name)}'] = item.id!;
+        }
+        // Mark path as loaded even when empty so we don't refetch every time.
+        if (chunks[i].isEmpty) {
+          map['$prefix<__empty__>'] = -1;
         }
       }
       _cachedOptions = map;
       _cachedOptionsAt = DateTime.now();
       return map;
-    }();
-    _optionsInFlight = future;
-    try {
-      return await future;
-    } finally {
-      if (identical(_optionsInFlight, future)) _optionsInFlight = null;
-    }
+    });
   }
 
   static Future<List<({int? id, String name})>> _fetchOptions({
@@ -778,72 +956,6 @@ class FlutterStockWebApi {
     } catch (e) {
       if (kDebugMode) debugPrint('FlutterStockWebApi._fetchOptions $path: $e');
       return const [];
-    }
-  }
-
-  static Future<StockItemModel?> _findNewestEntryOnList({
-    required HttpClient client,
-    required String base,
-    required Map<String, String> cookies,
-    required String bearerToken,
-    required String medicine,
-  }) async {
-    try {
-      final needle = medicine.trim().toLowerCase();
-      final uri = Uri.parse('$base/stock/entries').replace(
-        queryParameters: {
-          'office': 'main',
-          'q': medicine,
-          'search': medicine,
-        },
-      );
-      final res = await _request(
-        client,
-        method: 'GET',
-        uri: uri,
-        cookies: cookies,
-        bearerToken: bearerToken,
-        referer: '$base/stock/entries',
-      );
-      final html = await res.transform(utf8.decoder).join();
-      _storeCookies(cookies, res.cookies, res.headers);
-
-      // Prefer rows that mention this medicine; pick highest entry id
-      // (matches website stock number on this host).
-      final rowRe = RegExp(
-        r'<tr\b[^>]*class="[^"]*stock-entry-row[^"]*"[^>]*>([\s\S]*?)</tr>',
-        caseSensitive: false,
-      );
-      var bestId = 0;
-      for (final row in rowRe.allMatches(html)) {
-        final chunk = row.group(0) ?? '';
-        if (needle.isNotEmpty && !chunk.toLowerCase().contains(needle)) {
-          continue;
-        }
-        final idMatch = RegExp(
-          r'/stock/entries/(\d+)/edit',
-        ).firstMatch(chunk);
-        final id = int.tryParse(idMatch?.group(1) ?? '') ?? 0;
-        if (id > bestId) bestId = id;
-      }
-
-      if (bestId <= 0) {
-        // Fallback: any edit link on the page (search already scoped).
-        for (final m in RegExp(
-          r'/stock/entries/(\d+)/edit',
-        ).allMatches(html)) {
-          final id = int.tryParse(m.group(1) ?? '') ?? 0;
-          if (id > bestId) bestId = id;
-        }
-      }
-      if (bestId <= 0) return null;
-      return StockItemModel(
-        entryStockId: bestId,
-        stockDisplayId: bestId,
-        medicine: medicine,
-      );
-    } catch (_) {
-      return null;
     }
   }
 

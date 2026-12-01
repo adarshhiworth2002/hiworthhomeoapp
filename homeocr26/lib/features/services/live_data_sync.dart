@@ -3,15 +3,14 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 
-/// Keeps list data close to the website by polling while the app is visible
-/// and syncing immediately when the app returns to the foreground.
+/// Syncs home/list data when the app returns to the foreground.
+/// Does not poll on a timer — saved website data is fetched on open / resume.
 class LiveDataSync {
   LiveDataSync._();
 
-  /// How often to pull fresh data while the app is in the foreground.
+  /// Legacy default used by older call sites; periodic polling is disabled.
   static const Duration pollInterval = Duration(seconds: 3);
 
-  static Timer? _timer;
   static AppLifecycleListener? _lifecycle;
   static bool _running = false;
   static bool _syncing = false;
@@ -29,7 +28,7 @@ class LiveDataSync {
 
   static bool get isPaused => _pauseDepth > 0;
 
-  /// Start foreground polling + resume sync. Safe to call multiple times.
+  /// Start resume-only sync (no continuous polling). Safe to call multiple times.
   static void start({required Future<void> Function() onSync}) {
     _onSync = onSync;
     if (_running) return;
@@ -39,25 +38,15 @@ class LiveDataSync {
       onResume: () {
         unawaited(syncNow());
       },
-      onPause: () {
-        // Keep timer; syncNow no-ops while paused via lifecycle checks if needed.
-      },
     );
 
-    _timer?.cancel();
-    _timer = Timer.periodic(pollInterval, (_) {
-      unawaited(syncNow());
-    });
-
-    // First sync shortly after start so website edits show up quickly.
+    // One warm sync after home opens — not repeated every few seconds.
     unawaited(Future<void>.delayed(const Duration(milliseconds: 400), syncNow));
   }
 
   static void stop() {
     _running = false;
     _onSync = null;
-    _timer?.cancel();
-    _timer = null;
     _lifecycle?.dispose();
     _lifecycle = null;
   }

@@ -4,8 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../features/services/calendar_date.dart';
-import '../features/services/invoice_series_filter.dart';
 import '../features/services/payment_book_service.dart';
 import '../models/invoice_summary_model.dart';
 import '../models/payment_book_model.dart';
@@ -16,21 +14,28 @@ class PaymentBookViewModel extends ChangeNotifier {
   String error = '';
   PaymentBookModel book = const PaymentBookModel();
   PaymentBookFilter filter = PaymentBookFilter.today();
+  bool _disposed = false;
+  int _fetchGen = 0;
 
   List<InvoiceSummaryModel> get invoices => book.invoices;
 
-  /// Extra client-side pass for search typing (prefix).
+  /// Bills matching the filter sheet (date / customer / mode / invoice no.).
+  /// Do not drop non-A/R rows here — Payment Book totals include every bill
+  /// the API returned for the filter window.
   List<InvoiceSummaryModel> get visibleInvoices {
-    return book.invoices
-        .where(filter.matches)
-        .where(
-          (inv) => InvoiceSeriesFilter.isArSeries(
-            invoiceNumber: inv.invoiceNumber,
-            displayNumber: inv.displayNumber,
-            sequencePrefix: inv.sequencePrefix,
-          ),
-        )
-        .toList(growable: false);
+    return book.invoices.where(filter.matches).toList(growable: false);
+  }
+
+  void _safeNotify() {
+    if (_disposed) return;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _fetchGen++;
+    super.dispose();
   }
 
   static Future<PaymentBookModel> prefetch(
@@ -51,13 +56,13 @@ class PaymentBookViewModel extends ChangeNotifier {
 
   void applyFilter(PaymentBookFilter newFilter) {
     filter = newFilter;
-    notifyListeners();
+    _safeNotify();
   }
 
   /// Clears all filters (including today’s date) and refreshes in the background.
   void clearFilter(BuildContext context) {
     filter = const PaymentBookFilter();
-    notifyListeners();
+    _safeNotify();
     unawaited(
       fetch(context, forceRefresh: true, silent: true),
     );
@@ -69,16 +74,29 @@ class PaymentBookViewModel extends ChangeNotifier {
     bool silent = false,
     PaymentBookFilter? applyFilter,
   }) async {
+    if (_disposed) return;
+    final gen = ++_fetchGen;
+
     if (applyFilter != null) {
       filter = applyFilter;
-      notifyListeners();
+      _safeNotify();
     }
 
     try {
-      if (!silent) {
+      // Paint any cached book first so Credit Unpaid/Paid colour filters are
+      // tappable immediately while the network refresh runs.
+      final cached = PaymentBookService.cachedBook;
+      if (cached != null && cached.invoices.isNotEmpty && book.invoices.isEmpty) {
+        book = cached;
+        loading = false;
+        error = '';
+        _safeNotify();
+      }
+
+      if (!silent && book.invoices.isEmpty) {
         loading = true;
         error = '';
-        notifyListeners();
+        _safeNotify();
       }
 
       final loginModel = Provider.of<LoginViewmodel>(context, listen: false);
@@ -87,7 +105,7 @@ class PaymentBookViewModel extends ChangeNotifier {
         return;
       }
 
-      book = await PaymentBookService.fetch(
+      final next = await PaymentBookService.fetch(
         sessionId: loginModel.sessionId!,
         dateFrom: filter.dateFrom == null
             ? null
@@ -99,22 +117,22 @@ class PaymentBookViewModel extends ChangeNotifier {
         paymentMode: filter.paymentModeApiValue,
         forceRefresh: forceRefresh,
       );
+      if (_disposed || gen != _fetchGen) return;
 
-      // Only sync dates from the API when the user asked for a date window.
-      // Clear-all leaves dates null — do not re-impose the API's today range
-      // or the list looks "stuck" on today after Clear.
-      if (filter.hasDateRange) {
-        final apiFrom = _parseApiDate(book.dateFrom) ?? filter.dateFrom;
-        final apiTo = _parseApiDate(book.dateTo) ?? filter.dateTo;
-        filter = filter.copyWith(dateFrom: apiFrom, dateTo: apiTo);
-      }
+      book = next;
+
+      // Keep the user's date window. Syncing from API/website used to collapse
+      // a custom range back to today (get_payment_book is today-only) and made
+      // Credit Paid/Unpaid flicker between 1 and 2 bills.
       error = '';
     } catch (e, s) {
       if (kDebugMode) debugPrint('$e\n$s');
+      if (_disposed || gen != _fetchGen) return;
       error = 'Network error. Please check your connection and try again.';
     } finally {
+      if (_disposed || gen != _fetchGen) return;
       loading = false;
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -123,10 +141,6 @@ class PaymentBookViewModel extends ChangeNotifier {
     final m = date.month.toString().padLeft(2, '0');
     final d = date.day.toString().padLeft(2, '0');
     return '$y-$m-$d';
-  }
-
-  static DateTime? _parseApiDate(String? raw) {
-    return CalendarDate.parse(raw);
   }
 
   static String formatAmount(double? value) {

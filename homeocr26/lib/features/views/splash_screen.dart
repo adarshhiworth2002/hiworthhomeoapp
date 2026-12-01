@@ -21,37 +21,43 @@ class SplashScreen extends StatefulWidget {
 class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
-  late Animation<double> _scaleAnimation;
-  late Animation<double> _fadeAnimation;
+  late Animation<double> _contentFade;
+  bool _logoPrecached = false;
 
   @override
   void initState() {
     super.initState();
 
+    // Soft fade for title / loader only — logo stays fully visible so the
+    // handoff from the native splash looks like one continuous screen.
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(seconds: 2),
+      duration: const Duration(milliseconds: 500),
     );
-
-    _scaleAnimation = Tween<double>(
-      begin: 0.5,
-      end: 1.0,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeOutBack));
-
-    _fadeAnimation = Tween<double>(
-      begin: 0,
-      end: 1,
-    ).animate(CurvedAnimation(parent: _controller, curve: Curves.easeIn));
-
+    _contentFade = CurvedAnimation(parent: _controller, curve: Curves.easeOut);
     _controller.forward();
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_goNext());
     });
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_logoPrecached) return;
+    _logoPrecached = true;
+    unawaited(
+      precacheImage(
+        const AssetImage('assets/images/athurasramam_logo.png'),
+        context,
+      ),
+    );
+  }
+
   Future<void> _goNext() async {
     final login = context.read<LoginViewmodel>();
-    final minSplash = Future<void>.delayed(const Duration(seconds: 3));
+    final minSplash = Future<void>.delayed(const Duration(milliseconds: 900));
     if (!login.isLoggedIn) {
       await login.restoreSession();
     }
@@ -66,12 +72,9 @@ class _SplashScreenState extends State<SplashScreen>
       PageRouteBuilder(
         pageBuilder: (context, animation, secondaryAnimation) =>
             stayLoggedIn ? const SelectionScreen() : const LoginPage(),
-        transitionDuration: const Duration(milliseconds: 500),
+        transitionDuration: const Duration(milliseconds: 400),
         transitionsBuilder: (context, animation, secondaryAnimation, child) {
-          return FadeTransition(
-            opacity: animation,
-            child: child,
-          );
+          return FadeTransition(opacity: animation, child: child);
         },
       ),
     );
@@ -107,55 +110,62 @@ class _SplashScreenState extends State<SplashScreen>
         ),
         child: SafeArea(
           bottom: false,
-          child: FadeTransition(
-            opacity: _fadeAnimation,
-            child: Align(
-              alignment: Alignment.center,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: r.formMaxWidth),
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: r.pagePadding),
-                  child: Column(
-                    children: [
-                      const Spacer(flex: 3),
-                      ScaleTransition(
-                        scale: _scaleAnimation,
-                        child: Image.asset(
-                          'assets/images/athurasramam_logo.png',
-                          width: logoSize,
-                          height: logoSize,
-                          fit: BoxFit.contain,
-                          filterQuality: FilterQuality.high,
-                        ),
-                      ),
-                      SizedBox(height: short ? 16 : 28),
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          'HOMEO ATHURASRAMAM',
-                          maxLines: 1,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontSize: titleSize,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: short? 3.2 : 4,
-                            color: Colors.white,
+          child: Align(
+            alignment: Alignment.center,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: r.formMaxWidth),
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: r.pagePadding),
+                child: Column(
+                  children: [
+                    const Spacer(flex: 3),
+                    // Same size / placement as native launch_background — always opaque.
+                    Image.asset(
+                      'assets/images/athurasramam_logo.png',
+                      width: logoSize,
+                      height: logoSize,
+                      fit: BoxFit.contain,
+                      filterQuality: FilterQuality.high,
+                      gaplessPlayback: true,
+                    ),
+                    SizedBox(height: short ? 16 : 28),
+                    FadeTransition(
+                      opacity: _contentFade,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'HOMEO ATHURASRAMAM',
+                              maxLines: 1,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: titleSize,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: short ? 3.2 : 4,
+                                color: Colors.white,
+                              ),
+                            ),
                           ),
-                        ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Natural Healing • Trusted Care',
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: subtitleSize,
+                              color: Colors.white.withValues(alpha: 0.7),
+                            ),
+                          ),
+                        ],
                       ),
-                      const SizedBox(height: 8),
-                      Text(
-                        'Natural Healing • Trusted Care',
-                        textAlign: TextAlign.center,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: subtitleSize,
-                          color: Colors.white.withValues(alpha: 0.7),
-                        ),
-                      ),
-                      const Spacer(flex: 2),
-                      const SizedBox(
+                    ),
+                    const Spacer(flex: 2),
+                    FadeTransition(
+                      opacity: _contentFade,
+                      child: const SizedBox(
                         width: 28,
                         height: 28,
                         child: CircularProgressIndicator(
@@ -163,9 +173,9 @@ class _SplashScreenState extends State<SplashScreen>
                           color: appBlue,
                         ),
                       ),
-                      SizedBox(height: bottomGap),
-                    ],
-                  ),
+                    ),
+                    SizedBox(height: bottomGap),
+                  ],
                 ),
               ),
             ),

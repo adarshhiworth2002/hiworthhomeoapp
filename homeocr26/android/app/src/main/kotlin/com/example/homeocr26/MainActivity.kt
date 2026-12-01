@@ -25,10 +25,11 @@ class MainActivity : FlutterActivity() {
     private val shareChannel = "com.example.homeocr26/share"
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            installSplashScreen().setOnExitAnimationListener { splashView ->
-                splashView.remove()
-            }
+        // Keep native + Flutter splash continuous: drop system splash
+        // instantly onto the matching windowBackground / first Flutter frame.
+        val splashScreen = installSplashScreen()
+        splashScreen.setOnExitAnimationListener { splashView ->
+            splashView.remove()
         }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)

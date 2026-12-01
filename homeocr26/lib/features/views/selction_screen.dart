@@ -36,7 +36,6 @@ class SelectionScreen extends StatefulWidget {
 class _SelectionScreenState extends State<SelectionScreen> {
   late final NetAmountViewModel _netAmountViewModel;
   late final PaymentBookViewModel _paymentBookViewModel;
-  Timer? _chequePollTimer;
   bool _chequePollBusy = false;
 
   static const Color _primaryBlue = Color(0xFF00BCF8);
@@ -56,14 +55,8 @@ class _SelectionScreenState extends State<SelectionScreen> {
     _paymentBookViewModel = PaymentBookViewModel();
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      // Immediate cheque pull + notification, then poll every few seconds so
-      // new deposits alert while the user stays on home (independent of
-      // the heavier warmAll / payment-book live sync).
+      // One cheque check on home open; resume sync covers later returns.
       unawaited(_pollChequeClearance());
-      _chequePollTimer?.cancel();
-      _chequePollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-        unawaited(_pollChequeClearance());
-      });
 
       unawaited(
             () async {
@@ -77,6 +70,7 @@ class _SelectionScreenState extends State<SelectionScreen> {
           await _paymentBookViewModel.fetch(
             context,
             silent: true,
+            forceRefresh: true,
             applyFilter: PaymentBookFilter.today(),
           );
 
@@ -134,13 +128,11 @@ class _SelectionScreenState extends State<SelectionScreen> {
   Future<void> _liveSync() async {
     if (!mounted) return;
 
-    // Soft warm other sections; always force payment book so it tracks the
-    // website within a few seconds (cache TTL is short).
-    // Cheque clearance has its own 3s poll + notification path.
+    // Resume / first open only — pull fresh website data once, then stop.
     await HomePrefetchService.warmAll(
       context,
       netAmountViewModel: _netAmountViewModel,
-      forceRefresh: false,
+      forceRefresh: true,
     );
 
     if (!mounted) return;
@@ -151,6 +143,9 @@ class _SelectionScreenState extends State<SelectionScreen> {
       forceRefresh: true,
       applyFilter: PaymentBookFilter.today(),
     );
+
+    if (!mounted) return;
+    await _pollChequeClearance();
   }
 
   // ==========================================================
@@ -159,8 +154,6 @@ class _SelectionScreenState extends State<SelectionScreen> {
 
   @override
   void dispose() {
-    _chequePollTimer?.cancel();
-    _chequePollTimer = null;
     LiveDataSync.stop();
 
     _netAmountViewModel.dispose();

@@ -25,6 +25,7 @@ import '../services/invoice_helper.dart';
 import '../services/appConfig.dart';
 import '../services/auth_session_store.dart';
 import '../services/flutter_customer_invoice_web_api.dart';
+import '../services/flutter_stock_web_api.dart';
 import '../services/invoice_stock_restore_helper.dart';
 import '../services/live_data_sync.dart';
 import '../services/odoo_rpc_helper.dart';
@@ -46,6 +47,7 @@ class _NamedOption {
     this.phone,
     this.defaultPaymentMode,
     this.creditLimitAmount,
+    this.isB2b,
   });
 
   final String name;
@@ -56,6 +58,8 @@ class _NamedOption {
   final String? defaultPaymentMode;
   /// `pharmacy.customer.credit_limit_amount` from Odoo.
   final double? creditLimitAmount;
+  /// B2B → A series; B2C / retail → R series.
+  final bool? isB2b;
 
   _NamedOption copyWith({
     String? name,
@@ -64,6 +68,7 @@ class _NamedOption {
     String? phone,
     String? defaultPaymentMode,
     double? creditLimitAmount,
+    bool? isB2b,
   }) {
     return _NamedOption(
       name: name ?? this.name,
@@ -72,15 +77,46 @@ class _NamedOption {
       phone: phone ?? this.phone,
       defaultPaymentMode: defaultPaymentMode ?? this.defaultPaymentMode,
       creditLimitAmount: creditLimitAmount ?? this.creditLimitAmount,
+      isB2b: isB2b ?? this.isB2b,
     );
   }
 
   @override
   bool operator ==(Object other) =>
-      other is _NamedOption && other.name == name && other.id == id;
+      other is _NamedOption &&
+      other.name.toLowerCase() == name.toLowerCase() &&
+      other.id == id;
 
   @override
-  int get hashCode => Object.hash(name, id);
+  int get hashCode => Object.hash(name.toLowerCase(), id);
+}
+
+/// One row per customer name (case-insensitive). Keeps the best id/details.
+List<_NamedOption> _dedupeNamedOptionsByName(Iterable<_NamedOption> items) {
+  final map = <String, _NamedOption>{};
+  for (final raw in items) {
+    final name = raw.name.trim();
+    if (name.isEmpty) continue;
+    final key = name.toLowerCase();
+    final prev = map[key];
+    if (prev == null) {
+      map[key] = raw.copyWith(name: name);
+      continue;
+    }
+    map[key] = prev.copyWith(
+      // Prefer an id when either side has one; incoming non-null wins so
+      // website master can replace a stale Odoo/history id for the same name.
+      id: raw.id ?? prev.id,
+      name: name,
+      address: raw.address ?? prev.address,
+      phone: raw.phone ?? prev.phone,
+      defaultPaymentMode: raw.defaultPaymentMode ?? prev.defaultPaymentMode,
+      creditLimitAmount: raw.creditLimitAmount ?? prev.creditLimitAmount,
+      isB2b: raw.isB2b ?? prev.isB2b,
+    );
+  }
+  return map.values.toList()
+    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 }
 
 /// Website `cus.discount` row for Discount Category.
@@ -372,8 +408,8 @@ class _LineTemplate {
       potency: s.potency?.trim().isEmpty == true ? null : s.potency?.trim(),
       company: s.company?.trim().isEmpty == true ? null : s.company?.trim(),
       batch: s.batch?.trim().isEmpty == true ? null : s.batch?.trim(),
-      manuf: s.mfd?.trim().isEmpty == true ? null : s.mfd?.trim(),
-      expiry: s.exp?.trim().isEmpty == true ? null : s.exp?.trim(),
+      manuf: StockDateParser.toMonthYearDisplay(s.mfd),
+      expiry: StockDateParser.toMonthYearDisplay(s.exp),
       pack: s.packing?.trim().isEmpty == true ? null : s.packing?.trim(),
       group: s.group?.trim().isEmpty == true ? null : s.group?.trim(),
       mrp: money(s.mrp),
@@ -386,11 +422,6 @@ class _LineTemplate {
   factory _LineTemplate.fromInvoiceLine(InvoiceLineModel l) {
     String? money(double? v) =>
         v == null ? null : v.toStringAsFixed(2);
-    String? displayDate(String? raw) {
-      final t = (raw ?? '').trim();
-      if (t.isEmpty) return null;
-      return StockDateParser.tryParse(t) ?? t;
-    }
 
     // Bill UI "MFD" column stores manufacture date in [manuf], not company name.
     return _LineTemplate(
@@ -398,8 +429,9 @@ class _LineTemplate {
       potency: l.potency,
       company: l.company,
       batch: l.batch,
-      manuf: displayDate(l.mfd) ?? displayDate(l.manufacturer),
-      expiry: displayDate(l.expiry),
+      manuf: StockDateParser.toMonthYearDisplay(l.mfd) ??
+          StockDateParser.toMonthYearDisplay(l.manufacturer),
+      expiry: StockDateParser.toMonthYearDisplay(l.expiry),
       pack: l.packing,
       group: l.group,
       mrp: money(l.mrp),
@@ -500,10 +532,13 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
   /// Required field labels to highlight in red on the expanded line.
   Set<String> _lineRequiredErrors = {};
   double? _customerAdvance;
+  /// Masters "Old Balance" (opening) — not the invoice credit bar "Used".
   double? _customerOldBalance;
-  /// Soft banner when outstanding + bill total exceeds credit limit (API).
+  /// Website credit bar Used (Limit − Remaining / all credit invoices).
+  double? _customerCreditUsed;
+  /// Soft banner when credit Balance is 0.
   String? _creditLimitWarningBanner;
-  /// True while outstanding + this bill exceeds the customer's credit limit.
+  /// True while credit Balance is 0 (or below).
   bool _creditLimitExceeded = false;
   /// Customer key (`id|name`) for which [_loadCustomerBalances] last finished.
   /// Save reuses that snapshot instead of re-scraping masters every time.
@@ -572,26 +607,36 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     if (edit != null) {
       _applyEditInvoice(edit);
     } else {
-      // Prefer a number freed by Discard (e.g. discard R0159 → next is R0159).
+      // Prefer a number freed by Discard (e.g. discard R0159 → next is R0159),
+      // but never go backwards when newer numbers already exist (R1037 → R1038).
       String? reused;
       try {
         reused = Provider.of<CustomerMedViewmodel>(context, listen: false)
             .takeReuseInvoiceNumber();
       } catch (_) {}
-      if ((reused ?? '').trim().isNotEmpty) {
-        _invoiceNumber = reused!.trim();
-        _reusedDiscardedNumber = true;
-      } else {
-        _invoiceNumber = InvoiceHelper.nextFromLatest(
-          ids: widget.existingInvoices.map((e) => e.id),
-          numbers: widget.existingInvoices.map((e) => e.displayNumber),
-        );
-        if (_invoiceNumber.isEmpty) {
-          _invoiceNumber = InvoiceHelper.nextInvoiceNumber([
-            ...widget.existingNumbers,
-            ...widget.existingInvoices.map((e) => e.displayNumber),
-          ]);
+      final seriesHint =
+          InvoiceHelper.seriesLetter(reused) ?? _seriesForCustomer(null);
+      final next = _previewNextInvoiceNumber(series: seriesHint);
+      final reusedTrim = (reused ?? '').trim();
+      if (reusedTrim.isNotEmpty) {
+        final reusedN = int.tryParse(
+              RegExp(r'(\d+)\s*$').firstMatch(reusedTrim)?.group(1) ?? '',
+            ) ??
+            0;
+        final nextN = int.tryParse(
+              RegExp(r'(\d+)\s*$').firstMatch(next)?.group(1) ?? '',
+            ) ??
+            0;
+        // Stale reuse (e.g. R1033) while R1037 already exists → use R1038.
+        if (nextN > reusedN + 1) {
+          _invoiceNumber = next;
+        } else {
+          _invoiceNumber = reusedTrim;
+          _reusedDiscardedNumber = true;
         }
+      } else {
+        // Preview only — live number is assigned on Save.
+        _invoiceNumber = next;
       }
     }
     _seedFromExistingInvoices();
@@ -616,26 +661,33 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       }
       _seedDefaultBilledBy();
       _loadSavedNames();
-      _loadPartnerNames();
-      _loadPharmacyCustomers();
       _loadResponsiblePeople();
+      _loadDoctors();
       _loadMasterDropdowns();
       _loadDiscountCategories();
       // New bill: seed dropdown pools from stock. Edit: seed already has lines
       // — skip the heavy get_stock_list(300) so open stays fast.
       if (widget.editInvoice == null) {
+        unawaited(_loadPartnerNames());
+        unawaited(_loadPharmacyCustomers());
         unawaited(_loadStockSuggestionPools());
-      }
-      _loadNextInvoiceNumber();
-      // Edit path: merge server line ids first, then hydrate Available Stock
-      // per batch (stock_in_hand is often a product total — ignore it).
-      if (widget.editInvoice != null) {
-        unawaited(() async {
-          await _refreshEditHeaderFromServer();
-          if (!mounted) return;
-          await _hydrateEditLinesStock();
-        }());
+        // Keep local preview unless Discard freed a number. Do not chase the
+        // website create-page sequence (that consumes numbers before Save).
+        if (!_reusedDiscardedNumber) {
+          unawaited(_loadNextInvoiceNumber());
+        }
+      } else {
+        // Edit: Available Stock first (parallel with light header refresh).
+        // Defer slow customer-directory HTML scrape until after hydrate.
+        unawaited(_hydrateEditLinesStock());
+        unawaited(_refreshEditHeaderFromServer());
         unawaited(_prefetchEditFormForSave());
+        unawaited(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 400));
+          if (!mounted) return;
+          unawaited(_loadPartnerNames());
+          unawaited(_loadPharmacyCustomers());
+        }());
       }
       _recalculate();
     });
@@ -929,69 +981,112 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     }
   }
 
-  /// After opening an existing bill: refresh Available Stock from the selected
-  /// batch / entry_stock_id stock row (invoice `stock_in_hand` can be a
-  /// product-wide total — always prefer get_stock_list per entry).
+  /// After opening an existing bill: fill Available Stock per line batch.
   Future<void> _hydrateEditLinesStock() async {
     if (widget.editInvoice == null || _lines.isEmpty) return;
-    final needsLookup = <_BillLine>[];
     for (final line in _lines) {
-      if (!line.fromStock) continue;
-      // Available Stock only once BATCH (or entry) is known.
-      final hasBatch = (line.batch ?? '').trim().isNotEmpty;
-      final hasEntry =
-          (line.entryStockId ?? line.committedEntryStockId) != null &&
-              (line.entryStockId ?? line.committedEntryStockId)! > 0;
-      if (!hasBatch && !hasEntry) continue;
-      needsLookup.add(line);
-    }
-    if (needsLookup.isEmpty) return;
-    final products = <String>{};
-    for (final line in needsLookup) {
-      final p = (line.product ?? '').trim();
-      if (p.isNotEmpty) products.add(p);
-    }
-    await Future.wait([
-      for (final p in products) _enrichOptionsForProduct(p),
-    ]);
-    if (!mounted) return;
-    for (final line in needsLookup) {
       if (!mounted) return;
-      await _refreshAvailableStockForLine(line);
-      // Product search can miss the billed entry — retry with batch query and
-      // merge into the product cache so entry/batch match works.
-      if ((line.availableStock ?? '').trim().isEmpty &&
-          (line.batch ?? '').trim().isNotEmpty) {
-        final product = (line.product ?? '').trim();
-        final batch = (line.batch ?? '').trim();
-        final extra = await _fetchStockSearch(
-          product.isNotEmpty ? '$product $batch' : batch,
-        );
-        if (!mounted) return;
-        if (product.isNotEmpty && extra.isNotEmpty) {
-          final key = product.toLowerCase();
-          final prior = _stockSearchCache[key] ?? const <StockItemModel>[];
-          final seen = <int>{
-            for (final s in prior)
-              if (s.entryStockId != null) s.entryStockId!,
-          };
-          final merged = [...prior];
-          for (final s in extra) {
-            final id = s.entryStockId;
-            if (id != null && id > 0 && !seen.add(id)) continue;
-            merged.add(s);
-          }
-          _stockSearchCache[key] = merged;
-        }
-        await _refreshAvailableStockForLine(line);
+      if (!line.fromStock) continue;
+      await _ensureAvailableStockForExistingLine(line);
+    }
+  }
+
+  /// Resolve Available Stock for an existing invoice line by product + batch
+  /// (same rule as BATCH pick). Does not clear other line fields.
+  Future<void> _ensureAvailableStockForExistingLine(_BillLine line) async {
+    if (!line.fromStock) return;
+    final product = (line.product ?? '').trim();
+    final batch = (line.batch ?? '').trim();
+    final entryId = line.entryStockId ?? line.committedEntryStockId;
+    if (product.isEmpty && batch.isEmpty && (entryId == null || entryId <= 0)) {
+      return;
+    }
+
+    StockItemModel? matchByBatch(List<StockItemModel> rows) {
+      if (batch.isEmpty) return null;
+      final hits = <StockItemModel>[
+        for (final s in rows)
+          if (_fieldEquals(s.batch, batch)) s,
+      ];
+      return _pickBestStockRow(hits);
+    }
+
+    // 1) Product stock rows → match batch only (ignore potency/pack filters).
+    var rows = product.isNotEmpty
+        ? await _stockRowsForProduct(product)
+        : const <StockItemModel>[];
+    if (!mounted) return;
+    var match = matchByBatch(rows);
+    if (match == null && entryId != null && entryId > 0) {
+      match = _stockRowForEntry(rows, entryId);
+      if (match != null &&
+          batch.isNotEmpty &&
+          (match.batch ?? '').trim().isNotEmpty &&
+          !_fieldEquals(match.batch, batch)) {
+        match = null;
       }
-      // Last resort: get_stock by entry_stock_id for this batch's qty.
-      if ((line.availableStock ?? '').trim().isEmpty) {
-        final entryId = line.entryStockId ?? line.committedEntryStockId;
-        if (entryId != null && entryId > 0) {
-          await _hydrateAvailableFromStockDetail(line, entryId);
+    }
+
+    // 2) Widen with "product batch" search when the first page missed it.
+    if (match == null && batch.isNotEmpty) {
+      final extra = await _fetchStockSearch(
+        product.isNotEmpty ? '$product $batch' : batch,
+      );
+      if (!mounted) return;
+      if (product.isNotEmpty && extra.isNotEmpty) {
+        final key = product.toLowerCase();
+        final prior = _stockSearchCache[key] ?? const <StockItemModel>[];
+        final seen = <int>{
+          for (final s in prior)
+            if (s.entryStockId != null) s.entryStockId!,
+        };
+        final merged = [...prior];
+        for (final s in extra) {
+          final id = s.entryStockId;
+          if (id != null && id > 0 && !seen.add(id)) continue;
+          merged.add(s);
         }
+        _stockSearchCache[key] = merged;
+        rows = merged
+            .where((s) => _sameMedicine(s, product))
+            .toList(growable: false);
+      } else {
+        rows = extra;
       }
+      match = matchByBatch(rows);
+    }
+
+    final remaining = match?.entrySellableQty;
+    if (remaining != null && remaining >= 0) {
+      if (!mounted) return;
+      setState(() {
+        final reserved = _reservedQtyForStockIdentity(line);
+        // List qty is warehouse remaining for this batch after prior bills.
+        line.warehouseStockBase = remaining + reserved;
+        line.availableStock = remaining == remaining.roundToDouble()
+            ? remaining.toInt().toString()
+            : remaining.toStringAsFixed(2);
+        if (match!.entryStockId != null &&
+            (line.entryStockId == null || line.entryStockId! <= 0)) {
+          line.entryStockId = match.entryStockId;
+        }
+        final token = (match.qrToken ?? '').trim();
+        if (_isUsableQrToken(token) && !_isUsableQrToken(line.addQrData)) {
+          line.addQrData = token;
+        }
+        if (kDebugMode) {
+          debugPrint(
+            'ensureAvail: $product batch=$batch entry=${match.entryStockId} '
+            'remaining=$remaining available=${line.availableStock}',
+          );
+        }
+      });
+      return;
+    }
+
+    // 3) get_stock by entry_stock_id.
+    if (entryId != null && entryId > 0) {
+      await _hydrateAvailableFromStockDetail(line, entryId);
     }
   }
 
@@ -1132,25 +1227,33 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     });
   }
 
+  /// Website math: Used = historical credit used across this customer's
+  /// invoices; Balance = Limit − Used (− this credit bill while drafting).
+  ({double used, double balance, double bill}) _creditBarAmounts(
+    InvoiceCalcResult totals,
+  ) {
+    final limit = _customer?.creditLimitAmount ?? 0;
+    final historical = _customerCreditUsed ?? 0;
+    final bill = _isCreditPayment
+        ? (totals.total > 0 ? totals.total : totals.balance)
+        : 0.0;
+    final used = historical + (bill > 0 ? bill : 0);
+    final balance = limit - used;
+    return (used: used, balance: balance, bill: bill);
+  }
+
   String? _buildCreditLimitBanner(InvoiceCalcResult totals) {
     final limit = _customer?.creditLimitAmount ?? 0;
     if (limit <= 0) {
       _creditLimitExceeded = false;
       return null;
     }
-    final bill = totals.total > 0 ? totals.total : totals.balance;
-    final used = _customerOldBalance ?? 0;
-    final info = CustomerCreditLimitInfo(
-      creditLimit: limit,
-      outstanding: used,
-      availableCredit: limit - used,
-      customerId: _customer?.id,
-      customerName: _customer?.name,
-    );
-    final exceeds = bill > 0 && info.wouldExceed(bill);
+    final bar = _creditBarAmounts(totals);
+    // Warning only when Balance is 0 (or below) — same as website.
+    final exceeds = bar.balance <= 0.009 && bar.used > 0.009;
     _creditLimitExceeded = exceeds;
     if (!exceeds) return null;
-    return 'Credit limit is exceeded. Increase the limit on the website or '
+    return 'Credit balance is 0. Increase the credit limit on the website or '
         'reduce this bill to save.';
   }
 
@@ -1162,10 +1265,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     if (_customer == null || limit == null || limit <= 0) {
       return const SizedBox.shrink();
     }
-    final used = _customerOldBalance ?? 0;
-    final remaining = limit - used;
-    final bill = _totals.total > 0 ? _totals.total : _totals.balance;
-    final exceeds = bill > 0 && (used + bill) > limit + 0.009;
+    final bar = _creditBarAmounts(_totals);
+    final used = bar.used;
+    final remaining = bar.balance;
+    final exceeds = remaining <= 0.009 && used > 0.009;
     final accent = exceeds ? const Color(0xFFE53935) : const Color(0xFF00BCF8);
     final bg = exceeds ? const Color(0xFFFFEBEE) : const Color(0xFFE3F7FE);
 
@@ -1223,7 +1326,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                 cell('Limit', limit),
                 cell('Used', used),
                 cell(
-                  'Remaining',
+                  'Balance',
                   remaining < 0 ? 0 : remaining,
                   emphasize: exceeds,
                 ),
@@ -1232,7 +1335,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             if (exceeds) ...[
               const SizedBox(height: 8),
               Text(
-                'Credit limit is exceeded. Saving this bill is blocked until '
+                'Credit balance is 0. Saving this bill is blocked until '
                 'the limit is increased on the website or the bill amount is reduced.',
                 style: TextStyle(
                   color: accent,
@@ -1288,8 +1391,12 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     for (final inv in widget.existingInvoices) {
       final name = (inv.displayCustomer ?? '').trim();
       if (name.isNotEmpty) {
-        byCustomer['${inv.pharmacyCustomerId ?? ''}|${name.toLowerCase()}'] =
-            _NamedOption(name: name, id: inv.pharmacyCustomerId);
+        final key = name.toLowerCase();
+        final prev = byCustomer[key];
+        final next = _NamedOption(name: name, id: inv.pharmacyCustomerId);
+        byCustomer[key] = prev == null
+            ? next
+            : prev.copyWith(id: next.id ?? prev.id, name: name);
       }
       final doctor = (inv.doctor ?? '').trim();
       if (doctor.isNotEmpty) {
@@ -1325,8 +1432,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
 
   Future<void> _loadSavedNames() async {
     final byCustomer = {
-      for (final c in _customers)
-        '${c.id ?? ''}|${c.name.toLowerCase()}': c,
+      for (final c in _dedupeNamedOptionsByName(_customers))
+        c.name.toLowerCase(): c,
     };
     final byDoctor = {
       for (final d in _doctors) d.name.toLowerCase(): d,
@@ -1338,7 +1445,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     for (final name in await BillNameStore.loadCustomers()) {
       final t = name.trim();
       if (t.isEmpty) continue;
-      byCustomer.putIfAbsent('|$t'.toLowerCase(), () => _NamedOption(name: t));
+      byCustomer.putIfAbsent(t.toLowerCase(), () => _NamedOption(name: t));
     }
     for (final name in await BillNameStore.loadDoctors()) {
       final t = name.trim();
@@ -1353,8 +1460,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
 
     if (!mounted) return;
     setState(() {
-      _customers = byCustomer.values.toList()
-        ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      _customers = _dedupeNamedOptionsByName(byCustomer.values);
       _doctors = byDoctor.values.toList()
         ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
       _responsiblePeople = byResponsible.values.toList()
@@ -1414,10 +1520,170 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       if (!mounted || names.isEmpty) return;
       setState(() {
         _mergeNamedOptions(_customers, names);
-        _mergeNamedOptions(_doctors, names);
+        // Do not merge partners into doctors — doctor master is separate.
       });
     } catch (e) {
       if (kDebugMode) debugPrint('partner names load: $e');
+    }
+  }
+
+  /// Bills that reserved a real invoice number.
+  ///
+  /// Cancelled/discarded bills free the number. Empty drafts that already
+  /// have R#### / A#### still consume it (e.g. R1037 draft → next is R1038).
+  bool _isCountableInvoiceForNumber(InvoiceSummaryModel inv) {
+    if (inv.sectionKey == 'cancel') return false;
+    final state =
+        (inv.moveState ?? inv.status ?? '').trim().toLowerCase();
+    if (state == 'cancel' || state == 'cancelled' || state == 'canceled') {
+      return false;
+    }
+    final display = inv.displayNumber.trim();
+    final raw = (inv.invoiceNumber ?? '').trim();
+    if (InvoiceHelper.isPlaceholderNumber(display) &&
+        InvoiceHelper.isPlaceholderNumber(raw)) {
+      return false;
+    }
+    // Prefer the concrete series number when display is a placeholder.
+    final number = InvoiceHelper.isPlaceholderNumber(display) ? raw : display;
+    if (InvoiceHelper.isPlaceholderNumber(number)) return false;
+    return true;
+  }
+
+  /// Numbers reserved by non-cancelled invoices (list + live cache).
+  List<InvoiceSummaryModel> _invoicesForNumberPreview() {
+    final byId = <int, InvoiceSummaryModel>{};
+    final nameless = <InvoiceSummaryModel>[];
+    void addAll(Iterable<InvoiceSummaryModel> source) {
+      for (final inv in source) {
+        if (!_isCountableInvoiceForNumber(inv)) continue;
+        final id = inv.id;
+        if (id != null && id > 0) {
+          byId[id] = inv;
+        } else {
+          nameless.add(inv);
+        }
+      }
+    }
+
+    addAll(widget.existingInvoices);
+    final cached = PaymentHistoryService.cachedInvoices;
+    if (cached != null && cached.isNotEmpty) {
+      addAll(cached);
+    }
+    try {
+      final live = Provider.of<CustomerInvoiceViewModel>(
+        context,
+        listen: false,
+      ).items;
+      if (live.isNotEmpty) addAll(live);
+    } catch (_) {}
+    return [...byId.values, ...nameless];
+  }
+
+  String _previewNextInvoiceNumber({String? series}) {
+    final countable = _invoicesForNumberPreview();
+    final numbers = <String>[
+      for (final e in countable)
+        InvoiceHelper.isPlaceholderNumber(e.displayNumber)
+            ? (e.invoiceNumber ?? e.displayNumber)
+            : e.displayNumber,
+      ...widget.existingNumbers,
+    ];
+    final want = (series ?? '').trim().toUpperCase();
+    if (want == 'A' || want == 'R') {
+      return InvoiceHelper.nextInSeries(
+        series: want,
+        ids: countable.map((e) => e.id),
+        numbers: numbers,
+      );
+    }
+    var next = InvoiceHelper.nextFromLatest(
+      ids: countable.map((e) => e.id),
+      numbers: numbers,
+    );
+    if (next.isEmpty) {
+      next = InvoiceHelper.nextInvoiceNumber(numbers);
+    }
+    // Default retail series when history is empty / legacy numeric only.
+    if (InvoiceHelper.seriesLetter(next) == null &&
+        !next.contains('/')) {
+      return InvoiceHelper.nextInSeries(
+        series: 'R',
+        ids: countable.map((e) => e.id),
+        numbers: numbers,
+      );
+    }
+    return next;
+  }
+
+  /// A series for B2B, R series for B2C / retail.
+  ///
+  /// Live website Type checkbox (`isB2b` from the edit form) wins. Name hints
+  /// like "TEST B2B" / "TEST B2C" fill gaps. Do NOT use old invoice b2bFlag —
+  /// that keeps a stale series after a website B2C↔B2B change.
+  String _seriesForCustomer(_NamedOption? customer) {
+    if (customer?.isB2b == true) return 'A';
+    if (customer?.isB2b == false) return 'R';
+    if (customer != null) {
+      final nameKey = customer.name.trim().toLowerCase();
+      if (RegExp(r'\bb2b\b').hasMatch(nameKey)) return 'A';
+      if (RegExp(r'\bb2c\b').hasMatch(nameKey)) return 'R';
+    }
+    return 'R';
+  }
+
+  /// True once any product line is tied to the current bill number on the server.
+  bool get _hasCommittedProductLines =>
+      _invoiceCommittedOnServer &&
+      _lines.any((l) => l.serverCommitted || l.serverCommittedQty > 0);
+
+  void _refreshInvoiceNumberForCustomer(_NamedOption? customer) {
+    if (widget.editInvoice != null) return;
+    // Freeze only after products are saved under this number — customer
+    // switches (B2B↔B2C) must retarget A/R while the bill is still empty.
+    if (_hasCommittedProductLines) {
+      if (kDebugMode) {
+        debugPrint(
+          'invoice series frozen (products committed) '
+          'keep=$_invoiceNumber customer=${customer?.name}',
+        );
+      }
+      return;
+    }
+    final series = _seriesForCustomer(customer);
+    final currentSeries = InvoiceHelper.seriesLetter(_invoiceNumber);
+    // A discarded reuse only keeps the number within the same series.
+    // Switching B2B↔B2C must drop the reuse lock and take the other series.
+    if (_reusedDiscardedNumber &&
+        currentSeries != null &&
+        currentSeries == series) {
+      return;
+    }
+    if (_reusedDiscardedNumber && currentSeries != series) {
+      _reusedDiscardedNumber = false;
+    }
+    final next = _previewNextInvoiceNumber(series: series);
+    if (next.isNotEmpty && next != _invoiceNumber) {
+      if (kDebugMode) {
+        debugPrint(
+          'invoice series → $series ($next) '
+          'customer=${customer?.name} isB2b=${customer?.isB2b} '
+          'was=$_invoiceNumber',
+        );
+      }
+      _invoiceNumber = next;
+      // New preview number is not yet a server draft for this customer.
+      if (_serverInvoiceId != null && !_hasCommittedProductLines) {
+        _serverInvoiceId = null;
+        _invoiceCommittedOnServer = false;
+        _draftCreatedThisSession = false;
+      }
+    } else if (kDebugMode && customer != null) {
+      debugPrint(
+        'invoice series unchanged $series ($_invoiceNumber) '
+        'customer=${customer.name} isB2b=${customer.isB2b}',
+      );
     }
   }
 
@@ -1425,16 +1691,77 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     if (widget.editInvoice != null) return;
     // Keep the number freed by Discard (do not jump ahead).
     if (_reusedDiscardedNumber) return;
+    if (_invoiceCommittedOnServer || _serverInvoiceId != null) return;
     try {
+      // Prefer local series-aware preview (A/R). Odoo peek is best-effort only.
+      final series = _seriesForCustomer(_customer);
+      final local = _previewNextInvoiceNumber(series: series);
+      if (local.isNotEmpty && mounted && local != _invoiceNumber) {
+        setState(() => _invoiceNumber = local);
+      }
+      if (!AppConfig.odooRpcEnabled) return;
       final sid = await _odooSessionId();
       if (sid.isEmpty || !mounted) return;
       final next = await OdooRpcHelper.peekNextCustomerInvoiceNumber(sid);
       if (!mounted) return;
       if (next == null || next.isEmpty) return;
+      // Only accept peek when it matches the customer's series.
+      final peekedSeries = InvoiceHelper.seriesLetter(next);
+      if (peekedSeries != null && peekedSeries != series) return;
       if (next == _invoiceNumber) return;
       setState(() => _invoiceNumber = next);
     } catch (e) {
       if (kDebugMode) debugPrint('load next invoice number: $e');
+    }
+  }
+
+  Future<void> _loadDoctors() async {
+    try {
+      final login = context.read<LoginViewmodel>();
+      var email = (login.loginEmail ?? '').trim();
+      var pass = login.loginPassword ?? '';
+      if (email.isEmpty || pass.isEmpty) {
+        final saved = await AuthSessionStore.load();
+        email = (saved?.email ?? '').trim();
+        pass = saved?.password ?? '';
+      }
+      if (email.isEmpty || pass.isEmpty) return;
+
+      final rows = await FlutterCustomerInvoiceWebApi.fetchDoctors(
+        email: email,
+        password: pass,
+        apiToken: AuthSessionStore.currentApiToken,
+        invoiceId: _serverInvoiceId ?? widget.editInvoice?.id,
+      );
+      if (!mounted || rows.isEmpty) return;
+
+      // Website Doctor master is authoritative (e.g. DR PISHARODY…).
+      final byName = <String, _NamedOption>{};
+      for (final row in rows) {
+        final name = row.name.trim();
+        if (name.isEmpty) continue;
+        final key = name.toLowerCase();
+        final prev = byName[key];
+        byName[key] = prev == null
+            ? _NamedOption(name: name, id: row.id)
+            : prev.copyWith(id: row.id ?? prev.id);
+      }
+      // Keep current selection / in-progress create if not yet on master.
+      final selected = _doctor;
+      if (selected != null && selected.name.trim().isNotEmpty) {
+        byName.putIfAbsent(
+          selected.name.toLowerCase(),
+          () => selected,
+        );
+      }
+      setState(() {
+        _doctors = byName.values.toList()
+          ..sort(
+            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+          );
+      });
+    } catch (e) {
+      if (kDebugMode) debugPrint('load doctors: $e');
     }
   }
 
@@ -1456,26 +1783,31 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
 
   Future<void> _loadPharmacyCustomers({bool silent = false}) async {
     try {
+      // Key only by name — same person from history/Odoo/website must not
+      // appear twice when ids differ.
       final map = <String, _NamedOption>{
-        for (final c in _customers)
-          '${c.id ?? ''}|${c.name.toLowerCase()}': c,
+        for (final c in _dedupeNamedOptionsByName(_customers))
+          c.name.toLowerCase(): c,
       };
 
       void put(_NamedOption opt) {
-        final key = '${opt.id ?? ''}|${opt.name.toLowerCase()}';
+        final name = opt.name.trim();
+        if (name.isEmpty) return;
+        final key = name.toLowerCase();
         final existing = map[key];
         map[key] = existing == null
-            ? opt
+            ? opt.copyWith(name: name)
             : existing.copyWith(
                 id: opt.id ?? existing.id,
+                name: name,
                 address: opt.address ?? existing.address,
                 phone: opt.phone ?? existing.phone,
                 defaultPaymentMode:
                     opt.defaultPaymentMode ?? existing.defaultPaymentMode,
                 creditLimitAmount:
                     opt.creditLimitAmount ?? existing.creditLimitAmount,
+                isB2b: opt.isB2b ?? existing.isB2b,
               );
-        map['|${opt.name.toLowerCase()}'] = map[key]!;
       }
 
       if (AppConfig.odooRpcEnabled) {
@@ -1513,14 +1845,16 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
           for (final row in webRows) {
             final name = row.name.trim();
             if (name.isEmpty) continue;
+            final credit =
+                (row.creditLimit != null && row.creditLimit! > 0)
+                    ? row.creditLimit
+                    : null;
             put(
               _NamedOption(
                 name: name,
                 id: row.customerId,
-                creditLimitAmount:
-                    (row.creditLimit != null && row.creditLimit! > 0)
-                        ? row.creditLimit
-                        : null,
+                creditLimitAmount: credit,
+                defaultPaymentMode: credit != null ? 'Credit' : null,
               ),
             );
           }
@@ -1577,10 +1911,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       }
 
       setState(() {
-        _customers = map.values.toSet().toList()
-          ..sort(
-            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
-          );
+        _customers = _dedupeNamedOptionsByName(map.values);
         if (refreshedSelected != null) {
           _customer = refreshedSelected;
         }
@@ -1966,6 +2297,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
   Future<void> _applyCustomerSelection(_NamedOption picked) async {
     var selected = picked;
     final payment = selected.defaultPaymentMode ??
+        ((selected.creditLimitAmount ?? 0) > 0 ? 'Credit' : null) ??
         _paymentModeFromInvoices(selected);
 
     // Paint the name immediately — never wait on network first.
@@ -1980,43 +2312,174 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
         _phoneCtrl.text = selected.phone ?? '';
       }
       _paymentMode = payment;
+      _refreshInvoiceNumberForCustomer(selected.name.isEmpty ? null : selected);
       _customerAdvance = null;
       _customerOldBalance = null;
+      _customerCreditUsed = null;
       _balancesLoadedKey = null;
       _creditLimitWarningBanner = null;
       _creditLimitExceeded = false;
-      if (selected.name.isNotEmpty &&
-          !_customers.any(
-                (c) => c.name.toLowerCase() == selected.name.toLowerCase(),
-          )) {
-        _customers = [..._customers, selected]
-          ..sort(
-                (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
-          );
-      } else if (selected.name.isNotEmpty) {
-        _customers = _customers
-            .map(
-              (c) => c.name.toLowerCase() == selected.name.toLowerCase()
-                  ? selected.copyWith(
-                      id: selected.id ?? c.id,
-                      address: selected.address ?? c.address,
-                      phone: selected.phone ?? c.phone,
-                      creditLimitAmount:
-                          selected.creditLimitAmount ?? c.creditLimitAmount,
-                      defaultPaymentMode: selected.defaultPaymentMode ??
-                          c.defaultPaymentMode,
-                    )
-                  : c,
-            )
-            .toList();
+      if (selected.name.isNotEmpty) {
+        _customers = _dedupeNamedOptionsByName([..._customers, selected]);
       }
     });
     // Filling address must not steal the caret onto that field.
     _dismissKeyboardAfterFrame();
 
-    // Enrich from Odoo after the name is visible.
-    if (picked.id != null) {
-      try {
+    // Enrich from website master edit form (Laravel) or Odoo.
+    // Always re-read Type (is_b2b / is_b2c) from the live edit form so website
+    // B2C↔B2B changes apply even when the local list still has a stale flag.
+    try {
+      if (!AppConfig.odooRpcEnabled) {
+        final login = context.read<LoginViewmodel>();
+        var email = (login.loginEmail ?? '').trim();
+        var pass = login.loginPassword ?? '';
+        if (email.isEmpty || pass.isEmpty) {
+          final saved = await AuthSessionStore.load();
+          email = (saved?.email ?? '').trim();
+          pass = saved?.password ?? '';
+        }
+        if (email.isNotEmpty && pass.isNotEmpty) {
+          var customerId = selected.id;
+          // Local / history picks often have no master id — resolve by name
+          // so we can load the live Type checkboxes.
+          if (customerId == null && selected.name.trim().isNotEmpty) {
+            final rows =
+                await FlutterCustomerInvoiceWebApi.fetchCustomerMasterDirectory(
+              email: email,
+              password: pass,
+              apiToken: AuthSessionStore.currentApiToken,
+              search: selected.name.trim(),
+              maxPages: 1,
+            );
+            final want = selected.name.trim().toLowerCase();
+            for (final r in rows) {
+              if (r.name.trim().toLowerCase() == want &&
+                  r.customerId != null &&
+                  r.customerId! > 0) {
+                customerId = r.customerId;
+                break;
+              }
+            }
+            if (customerId == null) {
+              for (final r in rows) {
+                if (r.name.trim().toLowerCase().contains(want) &&
+                    r.customerId != null &&
+                    r.customerId! > 0) {
+                  customerId = r.customerId;
+                  break;
+                }
+              }
+            }
+            if (customerId != null) {
+              selected = selected.copyWith(id: customerId);
+              if (kDebugMode) {
+                debugPrint(
+                  'apply customer resolved id=$customerId for ${selected.name}',
+                );
+              }
+            }
+          }
+
+          if (customerId != null) {
+            final details =
+                await FlutterCustomerInvoiceWebApi.fetchCustomerMasterDetails(
+              customerId: customerId,
+              email: email,
+              password: pass,
+              apiToken: AuthSessionStore.currentApiToken,
+            );
+            if (details != null && mounted) {
+              // Live form Type wins. Name hint only if form flags were missing.
+              final nameHint = selected.name.trim().toLowerCase();
+              final inferredB2b = details.isB2b ??
+                  (RegExp(r'\bb2b\b').hasMatch(nameHint)
+                      ? true
+                      : RegExp(r'\bb2c\b').hasMatch(nameHint)
+                          ? false
+                          : null);
+              selected = _NamedOption(
+                name: selected.name,
+                id: customerId,
+                address: details.address ?? selected.address,
+                phone: details.phone ?? selected.phone,
+                defaultPaymentMode: details.isCredit == true
+                    ? 'Credit'
+                    : selected.defaultPaymentMode,
+                creditLimitAmount:
+                    details.creditLimit ?? selected.creditLimitAmount,
+                // Live form Type overwrites any stale local/history flag.
+                isB2b: inferredB2b ?? selected.isB2b,
+              );
+              if (kDebugMode) {
+                debugPrint(
+                  'apply customer details ${selected.name} '
+                  'isB2b=${selected.isB2b} (form=${details.isB2b}) '
+                  '→ series ${_seriesForCustomer(selected)}',
+                );
+              }
+              setState(() {
+                if (_customer != null &&
+                    (_customer!.id == customerId ||
+                        _customer!.id == picked.id ||
+                        _customer!.name.toLowerCase() ==
+                            picked.name.toLowerCase())) {
+                  _customer = selected;
+                  if ((selected.address ?? '').trim().isNotEmpty) {
+                    _addressCtrl.text = selected.address!;
+                  }
+                  if ((selected.phone ?? '').trim().isNotEmpty) {
+                    _phoneCtrl.text = selected.phone!;
+                  }
+                  _paymentMode = selected.defaultPaymentMode ??
+                      ((selected.creditLimitAmount ?? 0) > 0
+                          ? 'Credit'
+                          : null) ??
+                      _paymentModeFromInvoices(selected);
+                  _refreshInvoiceNumberForCustomer(selected);
+                  // Keep local list in sync so the next pick has id + Type.
+                  _customers = _dedupeNamedOptionsByName([
+                    ..._customers.where(
+                      (c) =>
+                          c.name.toLowerCase() != selected.name.toLowerCase(),
+                    ),
+                    selected,
+                  ]);
+                  if (details.oldBalance != null || details.advance != null) {
+                    _customerOldBalance =
+                        details.oldBalance ?? _customerOldBalance;
+                    _customerAdvance = details.advance ?? _customerAdvance;
+                  }
+                  if (details.creditUsed != null ||
+                      details.creditRemaining != null) {
+                    final limit = selected.creditLimitAmount ??
+                        details.creditLimit ??
+                        0;
+                    var used = details.creditUsed;
+                    if (used == null &&
+                        limit > 0 &&
+                        details.creditRemaining != null) {
+                      used = limit - details.creditRemaining!;
+                      if (used < 0) used = 0;
+                    }
+                    _customerCreditUsed = used ?? _customerCreditUsed;
+                  }
+                }
+              });
+            } else if (kDebugMode) {
+              debugPrint(
+                'apply customer details missing for '
+                '${selected.name} id=$customerId',
+              );
+            }
+          } else if (kDebugMode) {
+            debugPrint(
+              'apply customer: no master id for ${selected.name} — '
+              'cannot refresh B2B/B2C Type',
+            );
+          }
+        }
+      } else if (picked.id != null) {
         final sid = await _odooSessionId();
         if (sid.isNotEmpty) {
           final row =
@@ -2034,13 +2497,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                 _phoneCtrl.text = enriched.phone ?? _phoneCtrl.text;
                 _paymentMode = enriched.defaultPaymentMode ??
                     _paymentModeFromInvoices(enriched);
+                _refreshInvoiceNumberForCustomer(enriched);
               }
             });
           }
         }
-      } catch (e) {
-        if (kDebugMode) debugPrint('apply customer details: $e');
       }
+    } catch (e) {
+      if (kDebugMode) debugPrint('apply customer details: $e');
     }
 
     unawaited(_loadCustomerBalances(selected));
@@ -2073,12 +2537,27 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
         }
       }
 
-      ({double? advance, double? oldBalance})? hit;
+      ({
+        double? advance,
+        double? oldBalance,
+        double? creditLimit,
+        double? creditUsed,
+        double? creditRemaining,
+      })? hit;
 
-      bool useful(({double? advance, double? oldBalance})? h) =>
+      bool usefulCredit(
+        ({
+          double? advance,
+          double? oldBalance,
+          double? creditLimit,
+          double? creditUsed,
+          double? creditRemaining,
+        })? h,
+      ) =>
           h != null &&
-          ((h.advance != null && h.advance != 0) ||
-              (h.oldBalance != null && h.oldBalance != 0));
+          (h.creditUsed != null ||
+              h.creditRemaining != null ||
+              (h.creditLimit != null && h.creditLimit! > 0));
 
       if (!AppConfig.odooRpcEnabled) {
         var email = (login.loginEmail ?? '').trim();
@@ -2088,7 +2567,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
           email = (saved?.email ?? '').trim();
           pass = saved?.password ?? '';
         }
-        // Masters → Customers is the website source for Old Balance / Advance.
+        // Masters → Customers Balance column = Remaining (Limit − Used).
         if (email.isNotEmpty && pass.isNotEmpty) {
           final master =
               await FlutterCustomerInvoiceWebApi.fetchCustomerMasterBalances(
@@ -2099,7 +2578,13 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             apiToken: AuthSessionStore.currentApiToken,
           );
           if (master != null) {
-            hit = (advance: master.advance, oldBalance: master.oldBalance);
+            hit = (
+              advance: master.advance,
+              oldBalance: master.oldBalance,
+              creditLimit: master.creditLimit,
+              creditUsed: master.creditUsed,
+              creditRemaining: master.creditRemaining,
+            );
             if (master.creditLimit != null &&
                 master.creditLimit! > 0 &&
                 mounted &&
@@ -2113,16 +2598,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             }
           }
         }
-        if (!useful(hit) &&
-            flutterSid.isNotEmpty &&
-            moveId != null &&
-            moveId > 0) {
-          hit = await InvoiceDetailService.fetchCustomerBalances(
-            sessionId: flutterSid,
-            invoiceId: moveId,
-          );
-        }
-        if (!useful(hit) &&
+        if (!usefulCredit(hit) &&
             email.isNotEmpty &&
             pass.isNotEmpty &&
             moveId != null &&
@@ -2135,7 +2611,13 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             apiToken: AuthSessionStore.currentApiToken,
           );
           if (web != null) {
-            hit = (advance: web.advance, oldBalance: web.oldBalance);
+            hit = (
+              advance: web.advance ?? hit?.advance,
+              oldBalance: web.oldBalance ?? hit?.oldBalance,
+              creditLimit: web.creditLimit ?? hit?.creditLimit,
+              creditUsed: web.creditUsed ?? hit?.creditUsed,
+              creditRemaining: web.creditRemaining ?? hit?.creditRemaining,
+            );
             if (web.creditLimit != null &&
                 web.creditLimit! > 0 &&
                 mounted &&
@@ -2149,10 +2631,28 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             }
           }
         }
+        if (!usefulCredit(hit) &&
+            flutterSid.isNotEmpty &&
+            moveId != null &&
+            moveId > 0) {
+          final apiHit = await InvoiceDetailService.fetchCustomerBalances(
+            sessionId: flutterSid,
+            invoiceId: moveId,
+          );
+          if (apiHit != null) {
+            hit = (
+              advance: apiHit.advance ?? hit?.advance,
+              oldBalance: apiHit.oldBalance ?? hit?.oldBalance,
+              creditLimit: hit?.creditLimit,
+              creditUsed: hit?.creditUsed,
+              creditRemaining: hit?.creditRemaining,
+            );
+          }
+        }
       } else {
         final sid = await _odooSessionId();
         if (sid.isEmpty) return;
-        hit = await OdooRpcHelper.readCustomerFormBalances(
+        final odooHit = await OdooRpcHelper.readCustomerFormBalances(
           sid,
           customerName: name,
           moveIds: [
@@ -2160,8 +2660,32 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             if (widget.editInvoice?.id != null) widget.editInvoice!.id!,
           ],
         );
+        if (odooHit != null) {
+          hit = (
+            advance: odooHit.advance,
+            oldBalance: odooHit.oldBalance,
+            creditLimit: null,
+            creditUsed: odooHit.oldBalance,
+            creditRemaining: null,
+          );
+        }
       }
       if (!mounted) return;
+
+      // Resolve Used like the website: prefer Used, else Limit − Remaining,
+      // else sum of this customer's invoices.
+      final limitForUsed =
+          hit?.creditLimit ?? _customer?.creditLimitAmount ?? 0;
+      double? resolvedUsed = hit?.creditUsed;
+      if (resolvedUsed == null &&
+          limitForUsed > 0 &&
+          hit?.creditRemaining != null) {
+        resolvedUsed = limitForUsed - hit!.creditRemaining!;
+        if (resolvedUsed < 0) resolvedUsed = 0;
+      }
+      if (resolvedUsed == null) {
+        resolvedUsed = _outstandingFromInvoices(customer);
+      }
 
       // Refresh credit limit (Odoo RPC and/or website masters).
       CustomerCreditLimitInfo? credit;
@@ -2172,7 +2696,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
             sid,
             customerId: customer.id,
             customerName: name,
-            oldBalance: hit?.oldBalance ?? _customerOldBalance,
+            oldBalance: resolvedUsed ?? _customerCreditUsed,
           );
         }
       }
@@ -2182,6 +2706,9 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
         if (hit != null) {
           _customerAdvance = hit.advance;
           _customerOldBalance = hit.oldBalance;
+        }
+        if (resolvedUsed != null) {
+          _customerCreditUsed = resolvedUsed;
         }
         if (credit != null &&
             credit.hasLimit &&
@@ -2207,6 +2734,40 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     }
   }
 
+  /// Sum of this customer's invoice totals (credit used across all bills).
+  /// Excludes cancel and the bill currently being edited.
+  double? _outstandingFromInvoices(_NamedOption customer) {
+    final nameKey = customer.name.toLowerCase();
+    final editId = widget.editInvoice?.id ?? _serverInvoiceId;
+    var sum = 0.0;
+    var matched = false;
+    Iterable<InvoiceSummaryModel> source = widget.existingInvoices;
+    final cached = PaymentHistoryService.cachedInvoices;
+    if (cached != null && cached.isNotEmpty) {
+      source = cached;
+    }
+    for (final inv in source) {
+      if (inv.sectionKey == 'cancel') continue;
+      if (editId != null && inv.id == editId) continue;
+      final sameId = customer.id != null &&
+          inv.pharmacyCustomerId != null &&
+          customer.id == inv.pharmacyCustomerId;
+      final sameName =
+          (inv.displayCustomer ?? '').trim().toLowerCase() == nameKey;
+      if (!sameId && !sameName) continue;
+      // Credit usage tracks credit bills; fall back to any bill with amount.
+      final mode = (inv.paymentMode ?? '').toLowerCase();
+      final isCredit = mode.contains('credit') ||
+          inv.isCreditCustomer ||
+          mode.isEmpty;
+      if (!isCredit && mode.isNotEmpty) continue;
+      matched = true;
+      final amt = inv.total ?? inv.balance ?? 0;
+      if (amt > 0) sum += amt;
+    }
+    return matched ? sum : null;
+  }
+
   /// Blocks save when credit limit is exceeded. Returns false to abort save.
   Future<bool> _warnIfCreditLimitExceeded() async {
     final customer = _customer;
@@ -2220,48 +2781,30 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       if (!mounted) return false;
     }
 
-    final billAmount = _totals.total > 0 ? _totals.total : _totals.balance;
-    if (billAmount <= 0) return true;
-
-    CustomerCreditLimitInfo? info;
-    try {
-      if (AppConfig.odooRpcEnabled) {
-        final sid = await _odooSessionId();
-        if (sid.isNotEmpty) {
-          info = await OdooRpcHelper.readCustomerCreditLimitInfo(
-            sid,
-            customerId: customer.id,
-            customerName: customer.name,
-            oldBalance: _customerOldBalance,
-          );
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) debugPrint('credit limit check: $e');
-    }
-
     final limit =
-        info?.creditLimit ?? _customer?.creditLimitAmount ?? customer.creditLimitAmount ?? 0;
+        _customer?.creditLimitAmount ?? customer.creditLimitAmount ?? 0;
     if (limit <= 0) return true;
 
-    info ??= CustomerCreditLimitInfo(
-      creditLimit: limit,
-      outstanding: _customerOldBalance ?? 0,
-      availableCredit: limit - (_customerOldBalance ?? 0),
-      customerId: customer.id,
-      customerName: customer.name,
-    );
-
-    if (!info.wouldExceed(billAmount)) {
+    final bar = _creditBarAmounts(_totals);
+    // Block only when Balance is 0 (website credit exhausted).
+    if (bar.balance > 0.009) {
       if (_creditLimitExceeded) {
         setState(() => _creditLimitExceeded = false);
       }
       return true;
     }
+    if (bar.used <= 0.009) return true;
     if (!mounted) return false;
 
     setState(() => _creditLimitExceeded = true);
-    final message = info.warningMessage(billAmount);
+    String money(double v) =>
+        'Rs ${v == v.roundToDouble() ? v.toInt().toString() : v.toStringAsFixed(2)}';
+    final message = 'Credit balance is 0.\n\n'
+        'Credit Limit: ${money(limit)}\n'
+        'Used: ${money(bar.used)}\n'
+        'Balance: ${money(bar.balance < 0 ? 0 : bar.balance)}\n\n'
+        'Increase the credit limit on the website, or lower this bill amount, '
+        'then try again.';
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -3243,11 +3786,15 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     final target = product.trim();
     if (target.isEmpty) return const [];
     final items = await _fetchStockSearch(target);
+    final want = target.toLowerCase();
+    // Exact medicine name only — potencies/batches must not leak from
+    // similarly prefixed products.
     final exact = items
-        .where((s) =>
-    s.medicineLabel.trim().toLowerCase() == target.toLowerCase())
+        .where((s) => s.medicineLabel.trim().toLowerCase() == want)
         .toList(growable: false);
     if (exact.isNotEmpty) return exact;
+    // Fallback: still require full label equality via _fieldEquals path in
+    // pickers; keep startsWith only when search returned no exact row.
     return items.where((s) => _sameMedicine(s, target)).toList(growable: false);
   }
 
@@ -3587,30 +4134,49 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     final options = <String>[];
     final optionKeys = <String>{};
 
-    // Related options from matching stock rows (same lists with From stock on/off).
+    // Related options from matching stock rows for THIS medicine only.
+    // Narrowed by already-chosen Potency → Company → Pack (same as Company/Pack).
     if (product.isNotEmpty) {
       final related = await _stockRowsForProduct(product);
       if (!mounted) return;
       for (final s in related) {
+        final qty = s.entrySellableQty;
+        if (qty != null && qty <= 0) continue;
+        // Strict medicine match — never mix potencies/batches from other names.
+        if (!_fieldEquals(s.medicineLabel, product) &&
+            s.medicineLabel.trim().toLowerCase() != product.toLowerCase()) {
+          continue;
+        }
+        if (title != 'Potency' &&
+            (line.potency ?? '').trim().isNotEmpty &&
+            !_fieldEquals(s.potency, line.potency)) {
+          continue;
+        }
+        if (title != 'Company' &&
+            (line.company ?? '').trim().isNotEmpty &&
+            !_fieldEquals(s.company, line.company)) {
+          continue;
+        }
+        if (title != 'Pack' &&
+            (line.pack ?? '').trim().isNotEmpty &&
+            !_fieldEquals(s.packing, line.pack)) {
+          continue;
+        }
         final v = readField(s)?.trim();
         if (v == null || v.isEmpty) continue;
         final key = v.toLowerCase();
         if (optionKeys.add(key)) {
           options.add(v);
         }
-        _addOpt(pool, poolKeys, v);
-        _mergeTemplateIntoPools(_LineTemplate.fromStock(s));
       }
     }
 
-    // BATCH must stay editable even when stock rows omit batch (or Laravel
-    // stored HSN in batch). Always allow current + pool + free-text create.
-    final allowFreePick = title == 'BATCH' ||
-        !(line.fromStock && product.isNotEmpty);
-
-    // From stock + product: only values from that medicine's stock rows.
-    // Otherwise (free-text / no product / BATCH): master + pool create lists.
-    if (allowFreePick) {
+    // From stock + product: ONLY stock values for that medicine (Potency,
+    // Company, Pack, BATCH). Free-text / no product: master + pool lists.
+    // Potency with a product always stays medicine-scoped (even before BATCH).
+    final stockScoped =
+        product.isNotEmpty && (line.fromStock || title == 'Potency');
+    if (!stockScoped) {
       for (final o in fallbackOptions) {
         final v = o.trim();
         if (v.isEmpty) continue;
@@ -3640,8 +4206,12 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     }
 
     if (options.isEmpty) {
+      if (stockScoped) {
+        _toast('No $title in stock for this medicine');
+        return;
+      }
       if (title == 'BATCH') {
-        // Empty stock batches — still open picker so user can type a batch.
+        // Free-text bill: allow typing a batch when none are listed.
         options.add('');
       } else {
         _toast('No $title options available');
@@ -3649,12 +4219,22 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       }
     }
 
+    if (kDebugMode && title == 'Potency') {
+      debugPrint(
+        'pick Potency product="$product" fromStock=${line.fromStock} '
+        'stockScoped=$stockScoped options=${options.length} '
+        'sample=${options.take(8).join(", ")}',
+      );
+    }
+
     final picked = await _pickLineValue(
       title: title,
       options: options,
       selected: current,
-      rememberInto: pool,
-      rememberKeys: poolKeys,
+      // Do not remember stock-scoped picks into the global potency master.
+      rememberInto: stockScoped ? null : pool,
+      rememberKeys: stockScoped ? null : poolKeys,
+      lockOptions: stockScoped,
     );
     if (picked == null || !mounted) return;
 
@@ -3662,17 +4242,23 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       final next = picked.isEmpty ? null : picked;
       final prev = (current ?? '').trim();
       final changed = prev.toLowerCase() != (next ?? '').trim().toLowerCase();
-      // Identity picks (not Qty/discount): keep Product only, then re-apply
-      // the field just chosen. A batch may belong to a different potency/pack.
-      if (line.fromStock &&
-          changed &&
-          (title == 'Potency' ||
-              title == 'Company' ||
-              title == 'Pack' ||
-              title == 'BATCH')) {
-        line.clearRelatedExceptProduct();
-        line.clearStockDerivedFields();
-        assignField(next);
+      // Cascade clear only downstream fields so Potency/Company/Pack stay.
+      if (line.fromStock && changed) {
+        if (title == 'Potency') {
+          line.clearAfterPotencyChange();
+          assignField(next);
+        } else if (title == 'Company') {
+          line.clearAfterCompanyChange();
+          assignField(next);
+        } else if (title == 'Pack') {
+          line.clearAfterPackChange();
+          assignField(next);
+        } else if (title == 'BATCH') {
+          line.clearStockDerivedFields();
+          assignField(next);
+        } else {
+          assignField(next);
+        }
       } else {
         assignField(next);
       }
@@ -3701,16 +4287,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
   }
 
   String? _formatStockDateDisplay(String? raw) {
-    final t = (raw ?? '').trim();
-    if (t.isEmpty) return null;
-    if (RegExp(r'^\d{1,2}[/\-.]\d{2,4}$').hasMatch(t)) {
-      final parsed = StockDateParser.tryParse(t);
-      if (parsed == null || parsed.isEmpty) return t;
-      final parts = parsed.split('/');
-      if (parts.length == 3) return '${parts[1]}/${parts[2]}';
-      return parsed;
-    }
-    return StockDateParser.tryParse(t) ?? t;
+    return StockDateParser.toMonthYearDisplay(raw);
   }
 
   /// After BATCH is chosen: match by product + batch only (ignore previous
@@ -3863,8 +4440,12 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
   }
 
   Future<void> _pickPotencyForLine(_BillLine line) async {
-    // From stock + product: only potencies that exist on that medicine in stock.
-    if (line.fromStock && (line.product ?? '').trim().isNotEmpty) {
+    // From stock: only potencies available on this medicine's stock rows.
+    if (line.fromStock) {
+      if ((line.product ?? '').trim().isEmpty) {
+        _toast('Select a product first');
+        return;
+      }
       await _pickRelatedForLine(
         line,
         title: 'Potency',
@@ -4044,22 +4625,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     final qtyText = qty == qty.roundToDouble()
         ? qty.toInt().toString()
         : qty.toString();
-    String? displayDate(String? raw) {
-      final t = (raw ?? '').trim();
-      if (t.isEmpty) return null;
-      // Keep pharmacy MM/yyyy when that is what the API sent.
-      if (RegExp(r'^\d{1,2}[/\-.]\d{2,4}$').hasMatch(t)) {
-        final parsed = StockDateParser.tryParse(t);
-        if (parsed == null || parsed.isEmpty) return t;
-        final parts = parsed.split('/');
-        if (parts.length == 3) return '${parts[1]}/${parts[2]}';
-        return parsed;
-      }
-      return StockDateParser.tryParse(t) ?? t;
-    }
-
-    final manuf = displayDate(data.mfd);
-    final expiry = displayDate(data.expiry);
+    final manuf = StockDateParser.toMonthYearDisplay(data.mfd);
+    final expiry = StockDateParser.toMonthYearDisplay(data.expiry);
     final unitP = money(data.unitPrice);
     // Do not auto-fill line discount from QR — only show when user enters it.
 
@@ -4351,136 +4918,189 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
               return parts.join(' · ');
             }
 
-            return Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+            return Theme(
+              data: Theme.of(ctx).copyWith(
+                colorScheme: const ColorScheme.light(
+                  primary: sectionAccent,
+                  onPrimary: sectionOnAccent,
+                  surface: sectionCard,
+                  onSurface: sectionText,
+                ),
+                listTileTheme: const ListTileThemeData(
+                  textColor: sectionText,
+                  iconColor: sectionTextMuted,
+                  selectedColor: sectionAccent,
+                ),
               ),
-              child: SafeArea(
-                child: SizedBox(
-                  height: MediaQuery.sizeOf(ctx).height * 0.75,
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
-                        child: Row(
-                          children: [
-                            const Expanded(
-                              child: Text(
-                                'Product (from stock)',
-                                style: TextStyle(
-                                  color: sectionText,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 18,
-                                ),
-                              ),
-                            ),
-                            TextButton(
-                              onPressed: () => Navigator.pop(ctx),
-                              child: const Text('Close'),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: TextField(
-                          autofocus: true,
-                          style: const TextStyle(color: sectionText),
-                          decoration: InputDecoration(
-                            hintText: 'Search stock medicines…',
-                            hintStyle: TextStyle(
-                              color: sectionTextMuted,
-                            ),
-                            prefixIcon: const Icon(
-                              Icons.search,
-                              color: sectionTextMuted,
-                            ),
-                            filled: true,
-                            fillColor: sectionCard,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                          ),
-                          onChanged: (v) {
-                            setModal(() => query = v);
-                            debounce?.cancel();
-                            debounce = Timer(
-                              const Duration(milliseconds: 350),
-                                  () => runSearch(setModal),
-                            );
-                          },
-                        ),
-                      ),
-                      if (canCreate)
-                        ListTile(
-                          leading: const Icon(Icons.add, color: Color(0xFF00BCF8)),
-                          title: Text(
-                            'Create "$trimmed"',
-                            style: const TextStyle(
-                              color: Color(0xFF00BCF8),
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          onTap: () {
-                            _addOpt(_products, _productKeys, trimmed);
-                            Navigator.pop(
-                              ctx,
-                              StockItemModel(medicine: trimmed),
-                            );
-                          },
-                        ),
-                      if (loading)
-                        const Padding(
-                          padding: EdgeInsets.all(16),
-                          child: CircularProgressIndicator(
-                            color: Color(0xFF00BCF8),
-                          ),
-                        )
-                      else if (hits.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.all(16),
-                          child: Text(
-                            'No stock matches. Type to search or create.',
-                            style: TextStyle(color: sectionTextMuted),
-                          ),
-                        )
-                      else
-                        Expanded(
-                          child: ListView.builder(
-                            itemCount: hits.length,
-                            itemBuilder: (context, index) {
-                              final item = hits[index];
-                              final name = item.medicineLabel;
-                              final sub = subtitle(item);
-                              final isSelected =
-                                  selected != null &&
-                                      selected.toLowerCase() == name.toLowerCase();
-                              return ListTile(
-                                title: Text(
-                                  name,
-                                  style: const TextStyle(color: sectionText),
-                                ),
-                                subtitle: sub.isEmpty
-                                    ? null
-                                    : Text(
-                                  sub,
-                                  style: const TextStyle(
-                                    color: sectionTextMuted,
-                                    fontSize: 14,
+              child: Padding(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+                ),
+                child: SafeArea(
+                  child: SizedBox(
+                    height: MediaQuery.sizeOf(ctx).height * 0.75,
+                    child: Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
+                          child: Row(
+                            children: [
+                              const Expanded(
+                                child: Text(
+                                  'Product (from stock)',
+                                  style: TextStyle(
+                                    color: sectionText,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 18,
                                   ),
                                 ),
-                                trailing: isSelected
-                                    ? const Icon(
-                                  Icons.check,
-                                  color: Color(0xFF00BCF8),
-                                )
-                                    : null,
-                                onTap: () => Navigator.pop(ctx, item),
+                              ),
+                              if (loading)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 8),
+                                  child: SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: sectionAccent,
+                                    ),
+                                  ),
+                                ),
+                              TextButton(
+                                onPressed: () {
+                                  debounce?.cancel();
+                                  Navigator.pop(ctx);
+                                },
+                                child: const Text(
+                                  'Close',
+                                  style: TextStyle(color: sectionAccent),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: TextField(
+                            autofocus: true,
+                            style: const TextStyle(color: sectionText),
+                            cursorColor: sectionAccent,
+                            decoration: InputDecoration(
+                              hintText: 'Search stock medicines…',
+                              hintStyle: const TextStyle(
+                                color: sectionTextMuted,
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.search,
+                                color: sectionTextMuted,
+                              ),
+                              filled: true,
+                              fillColor: sectionCard,
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: const BorderSide(
+                                  color: sectionCardBorder,
+                                ),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: const BorderSide(
+                                  color: sectionAccent,
+                                  width: 1.5,
+                                ),
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            onChanged: (v) {
+                              // Keep prior hits visible while the next search
+                              // runs — never swap the list for a spinner.
+                              setModal(() => query = v);
+                              debounce?.cancel();
+                              debounce = Timer(
+                                const Duration(milliseconds: 350),
+                                () => runSearch(setModal),
                               );
                             },
                           ),
                         ),
-                    ],
+                        if (canCreate)
+                          ListTile(
+                            leading: const Icon(
+                              Icons.add,
+                              color: sectionAccent,
+                            ),
+                            title: Text(
+                              'Create "$trimmed"',
+                              style: const TextStyle(
+                                color: sectionAccent,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            onTap: () {
+                              debounce?.cancel();
+                              _addOpt(_products, _productKeys, trimmed);
+                              Navigator.pop(
+                                ctx,
+                                StockItemModel(medicine: trimmed),
+                              );
+                            },
+                          ),
+                        Expanded(
+                          child: hits.isEmpty
+                              ? Center(
+                                  child: Text(
+                                    loading
+                                        ? 'Searching…'
+                                        : 'No stock matches. Type to search or create.',
+                                    style: const TextStyle(
+                                      color: sectionTextMuted,
+                                    ),
+                                  ),
+                                )
+                              : ListView.builder(
+                                  itemCount: hits.length,
+                                  itemBuilder: (context, index) {
+                                    final item = hits[index];
+                                    final name = item.medicineLabel;
+                                    final sub = subtitle(item);
+                                    final isSelected = selected != null &&
+                                        selected.toLowerCase() ==
+                                            name.toLowerCase();
+                                    return ListTile(
+                                      title: Text(
+                                        name,
+                                        style: const TextStyle(
+                                          color: sectionText,
+                                        ),
+                                      ),
+                                      subtitle: sub.isEmpty
+                                          ? null
+                                          : Text(
+                                              sub,
+                                              style: const TextStyle(
+                                                color: sectionTextMuted,
+                                                fontSize: 14,
+                                              ),
+                                            ),
+                                      trailing: isSelected
+                                          ? const Icon(
+                                              Icons.check,
+                                              color: sectionAccent,
+                                            )
+                                          : null,
+                                      onTap: () {
+                                        debounce?.cancel();
+                                        Navigator.pop(ctx, item);
+                                      },
+                                    );
+                                  },
+                                ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -4521,13 +5141,26 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
         return StatefulBuilder(
           builder: (ctx, setModal) {
             final q = query.trim().toLowerCase();
-            final filtered = liveOptions
-                .where((o) {
-              if (q.isEmpty) return true;
-              final name = o.name.toLowerCase();
-              return matchContains ? name.contains(q) : name.startsWith(q);
-            })
-                .toList(growable: false);
+            final filtered = () {
+              final source = _dedupeNamedOptionsByName(liveOptions);
+              if (q.isEmpty) {
+                return source;
+              }
+              final starts = <_NamedOption>[];
+              final contains = <_NamedOption>[];
+              final seen = <String>{};
+              for (final o in source) {
+                final name = o.name.toLowerCase();
+                if (!seen.add(name)) continue;
+                if (name.startsWith(q)) {
+                  starts.add(o);
+                } else if (matchContains && name.contains(q)) {
+                  contains.add(o);
+                }
+              }
+              // Priority: names starting with the query, then other matches.
+              return [...starts, ...contains];
+            }();
             final canCreate = query.trim().isNotEmpty &&
                 !liveOptions.any(
                       (o) => o.name.toLowerCase() == query.trim().toLowerCase(),
@@ -4561,26 +5194,20 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                 }
                 setModal(() {
                   if (extra.isNotEmpty) {
-                    final byKey = <String, _NamedOption>{
-                      for (final o in liveOptions)
-                        '${o.id ?? ''}|${o.name.toLowerCase()}': o,
-                    };
-                    for (final o in extra) {
-                      final name = o.name.trim();
-                      if (name.isEmpty) continue;
-                      final key = '${o.id ?? ''}|${name.toLowerCase()}';
-                      final existing = byKey[key];
-                      byKey[key] = existing == null
-                          ? o
-                          : existing.copyWith(id: o.id ?? existing.id);
-                      byKey['|${name.toLowerCase()}'] = byKey[key]!;
-                    }
-                    liveOptions = byKey.values.toSet().toList()
-                      ..sort(
-                        (a, b) => a.name
-                            .toLowerCase()
-                            .compareTo(b.name.toLowerCase()),
-                      );
+                    final merged = _dedupeNamedOptionsByName([
+                      ...liveOptions,
+                      ...extra,
+                    ]);
+                    final rankNeedle = needle.toLowerCase();
+                    merged.sort((a, b) {
+                      final an = a.name.toLowerCase();
+                      final bn = b.name.toLowerCase();
+                      final aStarts = an.startsWith(rankNeedle);
+                      final bStarts = bn.startsWith(rankNeedle);
+                      if (aStarts != bStarts) return aStarts ? -1 : 1;
+                      return an.compareTo(bn);
+                    });
+                    liveOptions = merged;
                   }
                   if (gen == searchGen) isSearching = false;
                 });
@@ -4592,199 +5219,241 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
               }
             }
 
-            return Padding(
-              padding: EdgeInsets.only(
-                bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+            return Theme(
+              data: Theme.of(ctx).copyWith(
+                colorScheme: const ColorScheme.light(
+                  primary: sectionAccent,
+                  onPrimary: sectionOnAccent,
+                  surface: sectionCard,
+                  onSurface: sectionText,
+                ),
+                listTileTheme: const ListTileThemeData(
+                  textColor: sectionText,
+                  iconColor: sectionTextMuted,
+                  selectedColor: sectionAccent,
+                ),
               ),
-              child: SafeArea(
-                child: SizedBox(
-                  height: MediaQuery.sizeOf(ctx).height * 0.75,
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                title,
-                                style: const TextStyle(
-                                  color: sectionText,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 18,
-                                ),
-                              ),
-                            ),
-                            if (isSearching)
-                              const Padding(
-                                padding: EdgeInsets.only(right: 8),
-                                child: SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                ),
-                              )
-                            else if (liveOptions.isNotEmpty)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 4),
+              child: Padding(
+                padding: EdgeInsets.only(
+                  bottom: MediaQuery.viewInsetsOf(ctx).bottom,
+                ),
+                child: SafeArea(
+                  child: SizedBox(
+                    height: MediaQuery.sizeOf(ctx).height * 0.75,
+                    child: Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
+                          child: Row(
+                            children: [
+                              Expanded(
                                 child: Text(
-                                  '${filtered.length}/${liveOptions.length}',
-                                  style: TextStyle(
-                                    color: sectionTextMuted,
-                                    fontSize: 14,
+                                  title,
+                                  style: const TextStyle(
+                                    color: sectionText,
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 18,
                                   ),
                                 ),
                               ),
-                            TextButton(
-                              onPressed: () {
-                                debounce?.cancel();
-                                Navigator.pop(ctx);
-                              },
-                              child: const Text('Close'),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: TextField(
-                          autofocus: true,
-                          style: const TextStyle(color: sectionText),
-                          decoration: InputDecoration(
-                            hintText: remoteSearch != null
-                                ? 'Type to search website…'
-                                : 'Search or type to create…',
-                            hintStyle: TextStyle(
-                              color: sectionTextMuted,
-                            ),
-                            prefixIcon: const Icon(
-                              Icons.search,
-                              color: sectionTextMuted,
-                            ),
-                            filled: true,
-                            fillColor: sectionCard,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
+                              if (isSearching)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 8),
+                                  child: SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: sectionAccent,
+                                    ),
+                                  ),
+                                )
+                              else if (liveOptions.isNotEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 4),
+                                  child: Text(
+                                    '${filtered.length}/${liveOptions.length}',
+                                    style: const TextStyle(
+                                      color: sectionTextMuted,
+                                      fontSize: 14,
+                                    ),
+                                  ),
+                                ),
+                              TextButton(
+                                onPressed: () {
+                                  debounce?.cancel();
+                                  Navigator.pop(ctx);
+                                },
+                                child: const Text(
+                                  'Close',
+                                  style: TextStyle(color: sectionAccent),
+                                ),
+                              ),
+                            ],
                           ),
-                          onChanged: (v) {
-                            setModal(() {
-                              query = v;
-                              if (remoteSearch != null &&
-                                  v.trim().isNotEmpty) {
-                                // Show spinner immediately so we never flash
-                                // "No matches" before the debounced fetch.
-                                isSearching = true;
-                              } else {
-                                isSearching = false;
-                              }
-                            });
-                            debounce?.cancel();
-                            if (remoteSearch == null) return;
-                            final needle = v.trim();
-                            if (needle.isEmpty) return;
-                            debounce = Timer(
-                              const Duration(milliseconds: 400),
-                              () => unawaited(runRemoteSearch(needle)),
-                            );
-                          },
                         ),
-                      ),
-                      if (canCreate && !isSearching)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: TextField(
+                            autofocus: true,
+                            style: const TextStyle(color: sectionText),
+                            cursorColor: sectionAccent,
+                            decoration: InputDecoration(
+                              hintText: remoteSearch != null
+                                  ? 'Type to search website…'
+                                  : 'Search or type to create…',
+                              hintStyle: const TextStyle(
+                                color: sectionTextMuted,
+                              ),
+                              prefixIcon: const Icon(
+                                Icons.search,
+                                color: sectionTextMuted,
+                              ),
+                              filled: true,
+                              fillColor: sectionCard,
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: const BorderSide(
+                                  color: sectionCardBorder,
+                                ),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: const BorderSide(
+                                  color: sectionAccent,
+                                  width: 1.5,
+                                ),
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            onChanged: (v) {
+                              setModal(() {
+                                query = v;
+                                if (remoteSearch != null &&
+                                    v.trim().isNotEmpty) {
+                                  // Spinner only — keep current filtered rows.
+                                  isSearching = true;
+                                } else {
+                                  isSearching = false;
+                                }
+                              });
+                              debounce?.cancel();
+                              if (remoteSearch == null) return;
+                              final needle = v.trim();
+                              if (needle.isEmpty) return;
+                              debounce = Timer(
+                                const Duration(milliseconds: 400),
+                                () => unawaited(runRemoteSearch(needle)),
+                              );
+                            },
+                          ),
+                        ),
+                        if (canCreate && !isSearching)
+                          ListTile(
+                            leading: const Icon(
+                              Icons.add,
+                              color: sectionAccent,
+                            ),
+                            title: Text(
+                              'Create "${query.trim()}"',
+                              style: const TextStyle(
+                                color: sectionAccent,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            // Pop immediately with the name — never await network
+                            // here or the sheet can dismiss without a result and
+                            // the Customer field stays empty.
+                            onTap: () {
+                              debounce?.cancel();
+                              final name = query.trim();
+                              if (name.isEmpty) return;
+                              Navigator.pop(ctx, _NamedOption(name: name));
+                            },
+                          ),
                         ListTile(
-                          leading: const Icon(Icons.add, color: const Color(0xFF00BCF8)),
-                          title: Text(
-                            'Create "${query.trim()}"',
-                            style: const TextStyle(
-                              color: const Color(0xFF00BCF8),
-                              fontWeight: FontWeight.w700,
+                          title: const Text(
+                            'Clear selection',
+                            style: TextStyle(
+                              color: sectionTextMuted,
                             ),
                           ),
-                          // Pop immediately with the name — never await network
-                          // here or the sheet can dismiss without a result and
-                          // the Customer field stays empty.
                           onTap: () {
                             debounce?.cancel();
-                            final name = query.trim();
-                            if (name.isEmpty) return;
-                            Navigator.pop(ctx, _NamedOption(name: name));
+                            Navigator.pop(ctx, const _NamedOption(name: ''));
                           },
                         ),
-                      ListTile(
-                        title: Text(
-                          'Clear selection',
-                          style: TextStyle(
-                            color: sectionTextMuted,
-                          ),
-                        ),
-                        onTap: () {
-                          debounce?.cancel();
-                          Navigator.pop(ctx, const _NamedOption(name: ''));
-                        },
-                      ),
-                      const Divider(color: sectionCardBorder),
-                      Expanded(
-                        child: filtered.isEmpty
-                            ? Center(
-                          child: showSearching
-                              ? Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const SizedBox(
-                                      width: 28,
-                                      height: 28,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2.5,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      'Searching…',
-                                      style: TextStyle(
-                                        color: sectionTextMuted,
-                                      ),
-                                    ),
-                                  ],
+                        const Divider(color: sectionCardBorder),
+                        Expanded(
+                          child: filtered.isEmpty
+                              ? Center(
+                                  child: showSearching
+                                      ? const Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            SizedBox(
+                                              width: 28,
+                                              height: 28,
+                                              child:
+                                                  CircularProgressIndicator(
+                                                strokeWidth: 2.5,
+                                                color: sectionAccent,
+                                              ),
+                                            ),
+                                            SizedBox(height: 12),
+                                            Text(
+                                              'Searching…',
+                                              style: TextStyle(
+                                                color: sectionTextMuted,
+                                              ),
+                                            ),
+                                          ],
+                                        )
+                                      : Text(
+                                          canCreate
+                                              ? 'No matches — create above'
+                                              : liveOptions.isEmpty
+                                                  ? 'No saved options — type to create'
+                                                  : q.isEmpty
+                                                      ? 'Start typing…'
+                                                      : 'No matches',
+                                          style: const TextStyle(
+                                            color: sectionTextMuted,
+                                          ),
+                                        ),
                                 )
-                              : Text(
-                            canCreate
-                                ? 'No matches — create above'
-                                : liveOptions.isEmpty
-                                ? 'No saved options — type to create'
-                                : 'Start typing…',
-                            style: const TextStyle(color: sectionTextMuted),
-                          ),
-                        )
-                            : ListView.builder(
-                          itemCount: filtered.length,
-                          itemBuilder: (_, i) {
-                            final item = filtered[i];
-                            final isSelected =
-                                selected?.name == item.name &&
-                                    selected?.id == item.id;
-                            return ListTile(
-                              title: Text(
-                                item.name,
-                                style:
-                                const TextStyle(color: sectionText),
-                              ),
-                              trailing: isSelected
-                                  ? const Icon(
-                                Icons.check,
-                                color: const Color(0xFF00BCF8),
-                              )
-                                  : null,
-                              onTap: () {
-                                debounce?.cancel();
-                                Navigator.pop(ctx, item);
-                              },
-                            );
-                          },
+                              : ListView.builder(
+                                  itemCount: filtered.length,
+                                  itemBuilder: (_, i) {
+                                    final item = filtered[i];
+                                    final isSelected =
+                                        selected?.name == item.name &&
+                                            selected?.id == item.id;
+                                    return ListTile(
+                                      title: Text(
+                                        item.name,
+                                        style: const TextStyle(
+                                          color: sectionText,
+                                        ),
+                                      ),
+                                      trailing: isSelected
+                                          ? const Icon(
+                                              Icons.check,
+                                              color: sectionAccent,
+                                            )
+                                          : null,
+                                      onTap: () {
+                                        debounce?.cancel();
+                                        Navigator.pop(ctx, item);
+                                      },
+                                    );
+                                  },
+                                ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -4823,16 +5492,21 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     List<String>? rememberInto,
     Set<String>? rememberKeys,
     bool matchContains = false,
+    /// When true (stock medicine), never replace [options] with the global
+    /// potency master — that was making every potency appear again.
+    bool lockOptions = false,
   }) async {
     _dismissKeyboard();
-    // Ensure full website potency master is loaded before opening the picker.
+    // Free-text potency only: fill an empty/thin list from the website master.
+    // Stock-scoped callers already pass medicine-only potencies — do not
+    // overwrite those with the global list.
     if (title == 'Potency' &&
+        !lockOptions &&
+        options.isEmpty &&
         (_potencies.length < 50 || _potencyMasterRows.isEmpty)) {
       await _loadMasterDropdowns();
       if (!mounted) return null;
-      if (rememberInto == _potencies) {
-        options = List<String>.from(_potencies);
-      }
+      options = List<String>.from(_potencies);
     }
     final named = options.map((e) => _NamedOption(name: e)).toList();
     final picked = await _pickOrCreateName(
@@ -5015,40 +5689,114 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
 
       // Free-text line: write without stock_entry_id / stock deduction.
       if (!line.fromStock) {
-        // Laravel path: try matching stock and commit via add_to_invoice.
+        // Laravel path: keep as free-text (no stock deduction). Create the
+        // website draft if needed, then append a manual form line.
         if (!AppConfig.odooRpcEnabled) {
-          final flutterStock = await _resolveFlutterStockForCommit(line);
-          if (flutterStock != null) {
-            line.stockDisplayId ??= flutterStock.stockDisplayId;
-            line.entryStockId ??= flutterStock.entryStockId;
-            var token = _qrTokenFromFlutterStock(flutterStock);
-            token ??= await _lookupQrTokenFromStockDetail(
-              entryStockId: flutterStock.entryStockId,
-              stockDisplayId:
-                  flutterStock.stockDisplayId ?? flutterStock.stockId,
+          var email = (login.loginEmail ?? '').trim();
+          var pass = login.loginPassword ?? '';
+          if (email.isEmpty || pass.isEmpty) {
+            final saved = await AuthSessionStore.load();
+            email = (saved?.email ?? '').trim();
+            pass = saved?.password ?? '';
+          }
+          if (email.isEmpty || pass.isEmpty) {
+            _toast('Session expired. Please log in again.');
+            return false;
+          }
+
+          var manualMoveId = moveId;
+          if (manualMoveId == null || manualMoveId <= 0) {
+            final draft =
+                await FlutterCustomerInvoiceWebApi.createEmptyInvoiceViaWebsite(
+              email: email,
+              password: pass,
+              preferredInvoiceNumber: _invoiceNumber.trim(),
+              apiToken: AuthSessionStore.currentApiToken,
             );
-            if (_isUsableQrToken(token) ||
-                (flutterStock.entryStockId != null &&
-                    flutterStock.entryStockId! > 0)) {
-              line.fromStock = true;
-              if (_isUsableQrToken(token)) {
-                line.addQrData = token;
-              }
-              // Fall through to Path A / stock_id / website form below.
-            } else {
+            if (draft == null || draft.invoiceId <= 0) {
               _toast(
-                'Line ${i + 1}: could not find stock barcode for '
-                '${line.product ?? 'product'}. Pick From stock or scan QR.',
+                'Line ${i + 1}: could not create invoice for '
+                '${line.product ?? 'product'}.',
               );
               return false;
             }
-          } else {
+            manualMoveId = draft.invoiceId;
+            moveId = draft.invoiceId;
+            _serverInvoiceId = draft.invoiceId;
+            final num = draft.invoiceNumber.trim();
+            if (num.isNotEmpty) _invoiceNumber = num;
+            _invoiceCommittedOnServer = true;
+          }
+
+          final unit = InvoiceCalcHelper.parseNum(line.mrp);
+          final disc = InvoiceCalcHelper.parseNum(line.discount);
+          final taxPct = InvoiceCalcHelper.normalizeCustomerTaxPercent(
+            InvoiceCalcHelper.parseNum(line.tax),
+          );
+          // Laravel needs medicine_id (and related master ids) — free-text
+          // name fields alone do not create invoice lines on this host.
+          final masters = await FlutterStockWebApi.resolveMasterIds(
+            email: email,
+            password: pass,
+            apiToken: AuthSessionStore.currentApiToken,
+            medicine: line.product ?? '',
+            potency: line.potency,
+            packing: line.pack,
+            company: line.company,
+            group: line.group,
+            rack: line.rack,
+            createMissing: true,
+          );
+          final medicineId = masters['medicine_id'];
+          if (medicineId == null || medicineId <= 0) {
             _toast(
-              'Line ${i + 1}: free-text lines need a matching stock item '
-              'when Odoo is off. Turn on From stock or scan the product.',
+              'Line ${i + 1}: could not create/find medicine '
+              '${line.product ?? 'product'} on the website.',
             );
             return false;
           }
+          final ok =
+              await FlutterCustomerInvoiceWebApi.addManualLineViaWebsiteForm(
+            invoiceId: manualMoveId,
+            productName: line.product ?? '',
+            quantity: qty,
+            email: email,
+            password: pass,
+            potency: line.potency,
+            company: line.company,
+            pack: line.pack,
+            group: line.group,
+            batch: line.batch,
+            hsn: line.hsn,
+            rack: line.rack,
+            mfd: line.manuf,
+            expiry: line.expiry,
+            mrp: unit > 0 ? unit : null,
+            discount: disc > 0 ? disc : null,
+            taxPercent: taxPct,
+            medicineId: medicineId,
+            potencyId: masters['potency_id'],
+            packingId: masters['packing_id'],
+            companyId: masters['company_id'],
+            groupId: masters['group_id'],
+            rackId: masters['rack_id'],
+            sessionId: flutterSid,
+            apiToken: AuthSessionStore.currentApiToken,
+          );
+          if (!ok) {
+            _toast(
+              'Line ${i + 1}: could not add ${line.product ?? 'product'} '
+              '(From stock off). Try again or turn From stock on.',
+            );
+            return false;
+          }
+          line.serverCommitted = true;
+          line.serverCommittedQty = qty;
+          line.addedThisSession = true;
+          line.rpcAdjustedItemQty = false;
+          line.serverInvoiceId = manualMoveId;
+          _invoiceCommittedOnServer = true;
+          continue;
         } else {
           final manualMoveId = moveId;
           if (manualMoveId == null || manualMoveId <= 0) {
@@ -5270,7 +6018,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                     .trim();
             if (name.isNotEmpty) {
               final match =
-                  RegExp(r'(\d{3,5}/\d{4}-\d{2}|R\d+)').firstMatch(name);
+                  RegExp(r'(\d{3,5}/\d{4}-\d{2}|[AR]\d+)').firstMatch(name);
               if (match != null) {
                 _invoiceNumber = match.group(1)!;
               } else if (_invoiceNumber.trim().isEmpty) {
@@ -6586,15 +7334,42 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
         // stock entry must become a single absolute qty (extras → 0 on form).
         // Never overlay onto a force-zero'd (restocked) entry — that would
         // revive the old batch after an identity swap.
+        // Free-text (From stock off) rows have no entry_stock_id — overlay by
+        // medicine name so the header PUT cannot drop them.
         final byEntry = <int, Map<String, dynamic>>{};
+        final freeTextOverlays = <Map<String, dynamic>>[];
         for (final line in _lines) {
           if (!line.serverCommitted) continue;
           // After identity restock+re-add, entry_stock_id is the new row.
           final entryId = line.entryStockId ?? line.committedEntryStockId;
-          if (entryId == null || entryId <= 0) continue;
-          if (_forceZeroEntryStockIds.contains(entryId)) continue;
           final qty = InvoiceCalcHelper.parseNum(line.qty);
           if (qty <= 0) continue;
+          if (entryId == null || entryId <= 0) {
+            final medicine = (line.product ?? '').trim();
+            if (medicine.isEmpty) continue;
+            freeTextOverlays.add({
+              'medicine': medicine,
+              'qty': qty,
+              'discount': InvoiceCalcHelper.parseNum(line.discount),
+              'tax': InvoiceCalcHelper.normalizeCustomerTaxPercent(
+                InvoiceCalcHelper.parseNum(line.tax),
+              ),
+              'mrp': InvoiceCalcHelper.parseNum(line.mrp),
+              if ((line.batch ?? '').trim().isNotEmpty)
+                'batch': line.batch!.trim(),
+              if (line.hsn.trim().isNotEmpty) 'hsn': line.hsn.trim(),
+              if (line.rack.trim().isNotEmpty) 'rack': line.rack.trim(),
+              if ((line.potency ?? '').trim().isNotEmpty)
+                'potency': line.potency!.trim(),
+              if ((line.company ?? '').trim().isNotEmpty)
+                'company': line.company!.trim(),
+              if ((line.pack ?? '').trim().isNotEmpty) 'pack': line.pack!.trim(),
+              if ((line.group ?? '').trim().isNotEmpty)
+                'group': line.group!.trim(),
+            });
+            continue;
+          }
+          if (_forceZeroEntryStockIds.contains(entryId)) continue;
           final existing = byEntry[entryId];
           if (existing == null) {
             byEntry[entryId] = {
@@ -6626,7 +7401,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
               });
         }
         _forceZeroEntryStockIds.clear();
-        final overlays = byEntry.values.toList(growable: false);
+        final overlays = <Map<String, dynamic>>[
+          ...byEntry.values,
+          ...freeTextOverlays,
+        ];
         final ok = await FlutterCustomerInvoiceWebApi.updateInvoiceHeader(
           invoiceId: moveId,
           email: email,
@@ -6716,13 +7494,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
           setState(() {
             _customer = (_customer ?? _NamedOption(name: customerName))
                 .copyWith(id: resolved);
-            if (!_customers.any((c) => c.id == resolved)) {
-              _customers = [..._customers, _customer!]
-                ..sort(
-                      (a, b) =>
-                      a.name.toLowerCase().compareTo(b.name.toLowerCase()),
-                );
-            }
+            _customers = _dedupeNamedOptionsByName([
+              ..._customers,
+              _customer!,
+            ]);
           });
         }
       }
@@ -6850,42 +7625,25 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       final syncedLines = await _syncCommittedLines(login);
       if (!syncedLines) return;
 
+      // Cookies may already be warm from parallel start; don't block Save
+      // on a second form prefetch — header sync fetches what it needs.
       if (warmOnly != null) {
-        try {
-          await warmOnly;
-        } catch (e) {
-          if (kDebugMode) debugPrint('warm website session: $e');
-        }
+        unawaited(() async {
+          try {
+            await warmOnly;
+          } catch (e) {
+            if (kDebugMode) debugPrint('warm website session: $e');
+          }
+        }());
       }
-
-      // Prefetch AFTER line mutations so the form matches the new stock row.
       final moveIdForHeader =
           _serverInvoiceId ?? widget.editInvoice?.id;
       if (!AppConfig.odooRpcEnabled &&
           moveIdForHeader != null &&
           moveIdForHeader > 0) {
-        try {
-          FlutterCustomerInvoiceWebApi.invalidateInvoiceEditFormCache(
-            invoiceId: moveIdForHeader,
-          );
-          var email = (login.loginEmail ?? '').trim();
-          var pass = login.loginPassword ?? '';
-          if (email.isEmpty || pass.isEmpty) {
-            final saved = await AuthSessionStore.load();
-            email = (saved?.email ?? '').trim();
-            pass = saved?.password ?? '';
-          }
-          if (email.isNotEmpty && pass.isNotEmpty) {
-            await FlutterCustomerInvoiceWebApi.prefetchInvoiceEditForm(
-              invoiceId: moveIdForHeader,
-              email: email,
-              password: pass,
-              apiToken: AuthSessionStore.currentApiToken,
-            );
-          }
-        } catch (e) {
-          if (kDebugMode) debugPrint('prep header after lines: $e');
-        }
+        FlutterCustomerInvoiceWebApi.invalidateInvoiceEditFormCache(
+          invoiceId: moveIdForHeader,
+        );
       }
 
       // Always write header after lines so customer/billed_by stick on the
@@ -6951,13 +7709,14 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       // Next stock picker / stock list must refetch batch qty after Save.
       _stockSearchCache.clear();
       _publishSavedInvoiceLocally();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Bill $shown saved')),
-      );
       _billKept = true;
       for (final line in _lines) {
         line.addedThisSession = false;
       }
+      // SnackBar on the app messenger survives the route pop.
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Bill $shown saved')),
+      );
       Navigator.of(context).pop(true);
     } catch (e) {
       if (kDebugMode) debugPrint('save_bill err: $e');
@@ -6981,6 +7740,32 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
     final verified = _verifiedByCtrl.text.trim();
     final remarks = _remarksCtrl.text.trim();
     final discCat = (_discountCategory?.name ?? '').trim();
+    // Keep product lines in the local catalog so detail/list reopen shows
+    // them immediately (server free-text lines used to leave amount-only).
+    final lines = <InvoiceLineModel>[
+      for (final line in _lines)
+        if (line.hasRequiredLineFields)
+          InvoiceLineModel(
+            id: line.odooLineId,
+            productName: line.product,
+            potency: line.potency,
+            company: line.company,
+            batch: line.batch,
+            packing: line.pack,
+            group: line.group,
+            qty: InvoiceCalcHelper.parseNum(line.qty),
+            mrp: InvoiceCalcHelper.parseNum(line.mrp),
+            discount: InvoiceCalcHelper.parseNum(line.discount),
+            unitPrice: InvoiceCalcHelper.parseNum(line.unitP),
+            tax: InvoiceCalcHelper.parseNum(line.tax),
+            hsn: line.hsn.trim().isEmpty ? null : line.hsn.trim(),
+            rack: line.rack.trim().isEmpty ? null : line.rack.trim(),
+            mfd: line.manuf,
+            expiry: line.expiry,
+            stockEntryId: line.entryStockId ?? line.committedEntryStockId,
+            lineUid: line.addQrData,
+          ),
+    ];
     final summary = InvoiceSummaryModel(
       id: id,
       invoiceNumber: _invoiceNumber.trim().isEmpty
@@ -7021,6 +7806,7 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
       discountTotal: _totals.discountTotal,
       total: total,
       balance: _totals.balance,
+      lines: lines,
     );
     CustomerInvoiceViewModel.upsertInvoice(summary);
   }
@@ -7099,11 +7885,12 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
               double.tryParse((line.availableStock ?? '').trim()) ?? 0;
           _editingAvailBase = avail + startQty;
         }
-        // Edit opened before hydrate finished — refresh Available Stock now.
+        // Always resolve batch Available Stock when opening the line editor
+        // (hydrate may still be in flight or have missed this batch).
         if (line.fromStock &&
-            ((line.availableStock ?? '').trim().isEmpty ||
-                line.warehouseStockBase == null)) {
-          unawaited(_refreshAvailableStockForLine(line).then((_) {
+            ((line.batch ?? '').trim().isNotEmpty ||
+                (line.entryStockId ?? line.committedEntryStockId) != null)) {
+          unawaited(_ensureAvailableStockForExistingLine(line).then((_) {
             if (!mounted || _editingLineIndex != index) return;
             setState(() {
               _editingAvailBase =
@@ -7446,6 +8233,11 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                                             r.creditLimit! > 0)
                                         ? r.creditLimit
                                         : null,
+                                    defaultPaymentMode:
+                                        (r.creditLimit != null &&
+                                                r.creditLimit! > 0)
+                                            ? 'Credit'
+                                            : null,
                                   ),
                             ];
                           },
@@ -7457,18 +8249,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                             if (mounted) {
                               final opt = _NamedOption(name: trimmed);
                               setState(() {
-                                if (!_customers.any(
-                                  (c) =>
-                                      c.name.toLowerCase() ==
-                                      trimmed.toLowerCase(),
-                                )) {
-                                  _customers = [..._customers, opt]
-                                    ..sort(
-                                      (a, b) => a.name.toLowerCase().compareTo(
-                                            b.name.toLowerCase(),
-                                          ),
-                                    );
-                                }
+                                _customers = _dedupeNamedOptionsByName([
+                                  ..._customers,
+                                  opt,
+                                ]);
                               });
                             }
                             // Resolve pharmacy.customer id in the background.
@@ -7491,22 +8275,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                                         trimmed.toLowerCase()) {
                                   _customer = _customer!.copyWith(id: id);
                                 }
-                                _customers = _customers
-                                    .map(
-                                      (c) => c.name.toLowerCase() ==
-                                              trimmed.toLowerCase()
-                                          ? c.copyWith(id: id)
-                                          : c,
-                                    )
-                                    .toList();
-                                if (!_customers.any((c) => c.id == id)) {
-                                  _customers = [..._customers, withId]
-                                    ..sort(
-                                      (a, b) => a.name
-                                          .toLowerCase()
-                                          .compareTo(b.name.toLowerCase()),
-                                    );
-                                }
+                                _customers = _dedupeNamedOptionsByName([
+                                  ..._customers,
+                                  withId,
+                                ]);
                               });
                             } catch (e) {
                               if (kDebugMode) {
@@ -7575,9 +8347,8 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                           ? 'Responsible Person *'
                           : 'Responsible Person',
                       value: _responsible?.name,
-                      hint: _isCreditPayment
-                          ? 'Required for Credit'
-                          : 'Optional',
+                      // Only Credit bills show a hint (required). Cash/UPI/etc. stay blank.
+                      hint: _isCreditPayment ? 'Required for Credit' : null,
                       onTap: () async {
                         final picked = await _pickOrCreateName(
                           title: 'Responsible Person',
@@ -7608,10 +8379,41 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                       value: _doctor?.name,
                       hint: 'Select or create doctor',
                       onTap: () async {
+                        if (_doctors.isEmpty) {
+                          unawaited(_loadDoctors());
+                        }
                         final picked = await _pickOrCreateName(
                           title: 'Doctor',
                           options: _doctors,
                           selected: _doctor,
+                          matchContains: true,
+                          remoteSearch: (query) async {
+                            final login = context.read<LoginViewmodel>();
+                            var email = (login.loginEmail ?? '').trim();
+                            var pass = login.loginPassword ?? '';
+                            if (email.isEmpty || pass.isEmpty) {
+                              final saved = await AuthSessionStore.load();
+                              email = (saved?.email ?? '').trim();
+                              pass = saved?.password ?? '';
+                            }
+                            if (email.isEmpty || pass.isEmpty) {
+                              return const [];
+                            }
+                            final rows =
+                                await FlutterCustomerInvoiceWebApi.fetchDoctors(
+                              email: email,
+                              password: pass,
+                              apiToken: AuthSessionStore.currentApiToken,
+                              search: query,
+                              invoiceId:
+                                  _serverInvoiceId ?? widget.editInvoice?.id,
+                            );
+                            return [
+                              for (final r in rows)
+                                if (r.name.trim().isNotEmpty)
+                                  _NamedOption(name: r.name.trim(), id: r.id),
+                            ];
+                          },
                           onCreate: BillNameStore.rememberDoctor,
                         );
                         if (picked == null || !mounted) return;
@@ -7619,8 +8421,10 @@ class _CustomerNewInvoicePageState extends State<CustomerNewInvoicePage>
                           _doctor = picked.name.isEmpty ? null : picked;
                           if (picked.name.isNotEmpty &&
                               !_doctors.any((d) =>
-                              d.name.toLowerCase() ==
-                                  picked.name.toLowerCase())) {
+                                  (picked.id != null &&
+                                      d.id == picked.id) ||
+                                  d.name.toLowerCase() ==
+                                      picked.name.toLowerCase())) {
                             _doctors = [..._doctors, picked]
                               ..sort((a, b) => a.name
                                   .toLowerCase()
@@ -8308,18 +9112,18 @@ class _LineCardState extends State<_LineCard> {
           right: _CompactField('Mrp', fmtMoney(mrp > 0 ? mrp : null)),
         ),
         _CompactLineRow(
-          left: _CompactField('Dis', fmtNum(disc > 0 ? disc : null)),
-          right: _CompactField('Unit TP', fmtMoney(unitTp > 0 ? unitTp : null)),
-        ),
-        _CompactLineRow(
-          left: _CompactField('Unit P', fmtMoney(unitP > 0 ? unitP : null)),
+          left: _CompactField('Tax', fmtNum(taxPct > 0 ? taxPct : null)),
           right: _CompactField(
             'Tax Amt',
             taxAmt > 0 ? taxAmt.toStringAsFixed(2) : null,
           ),
         ),
         _CompactLineRow(
-          left: _CompactField('Tax', fmtNum(taxPct > 0 ? taxPct : null)),
+          left: _CompactField('Dis', fmtNum(disc > 0 ? disc : null)),
+          right: _CompactField('Unit TP', fmtMoney(unitTp > 0 ? unitTp : null)),
+        ),
+        _CompactLineRow(
+          left: _CompactField('Unit P', fmtMoney(unitP > 0 ? unitP : null)),
           right: _CompactField('Hsn', line.hsn.isEmpty ? null : line.hsn),
         ),
         _CompactLineRow(
@@ -8488,7 +9292,7 @@ class _LineCardState extends State<_LineCard> {
             line.qty = v;
             widget.onChanged();
           },
-          onNext: () => _moveTo(line.fromStock ? _disFocus : _mrpFocus),
+          onNext: () => _moveTo(line.fromStock ? _taxFocus : _mrpFocus),
         ),
         if (line.fromStock)
           _LineReadOnlyRow(
@@ -8507,29 +9311,19 @@ class _LineCardState extends State<_LineCard> {
               line.mrp = v;
               widget.onChanged();
             },
-            onNext: () => _moveTo(_disFocus),
+            onNext: () => _moveTo(_taxFocus),
           ),
         _LineTextRow(
-          label: 'Dis',
-          controller: _disCtrl,
-          focusNode: _disFocus,
+          label: 'Tax',
+          controller: _taxCtrl,
+          focusNode: _taxFocus,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           textInputAction: TextInputAction.next,
           onChanged: (v) {
-            line.discount = v;
-            line.discountAutoFromCategory = false;
-            line.discountUserEdited = true;
+            line.tax = v;
             widget.onChanged();
           },
-          onNext: () => _moveTo(_taxFocus),
-        ),
-        _LineReadOnlyRow(
-          label: 'Unit TP',
-          value: line.unitTp.trim().isEmpty ? null : line.unitTp,
-        ),
-        _LineReadOnlyRow(
-          label: 'Unit P',
-          value: line.unitP.trim().isEmpty ? null : line.unitP,
+          onNext: () => _moveTo(_disFocus),
         ),
         _LineReadOnlyRow(
           label: 'Tax Amt',
@@ -8538,16 +9332,26 @@ class _LineCardState extends State<_LineCard> {
               : null,
         ),
         _LineTextRow(
-          label: 'Tax',
-          controller: _taxCtrl,
-          focusNode: _taxFocus,
+          label: 'Dis',
+          controller: _disCtrl,
+          focusNode: _disFocus,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           textInputAction: TextInputAction.done,
           onChanged: (v) {
-            line.tax = v;
+            line.discount = v;
+            line.discountAutoFromCategory = false;
+            line.discountUserEdited = true;
             widget.onChanged();
           },
           onNext: () => FocusScope.of(context).unfocus(),
+        ),
+        _LineReadOnlyRow(
+          label: 'Unit TP',
+          value: line.unitTp.trim().isEmpty ? null : line.unitTp,
+        ),
+        _LineReadOnlyRow(
+          label: 'Unit P',
+          value: line.unitP.trim().isEmpty ? null : line.unitP,
         ),
         _LineDropdownRow(
           label: 'Hsn',
@@ -8572,26 +9376,19 @@ class _LineCardState extends State<_LineCard> {
         return;
       }
     }
-    final parsed = StockDateParser.tryParse(ctrl.text);
-    if (parsed == null) {
+    final display = StockDateParser.toMonthYearDisplay(ctrl.text);
+    if (display == null) {
       setState(() {
         if (manuf) {
-          _manufError = 'Invalid date (e.g. 1222 → 01/12/2022)';
+          _manufError = 'Invalid date (e.g. 1222 → 12/2022)';
         } else {
-          _expiryError = 'Invalid date (e.g. 1222 → 01/12/2022)';
+          _expiryError = 'Invalid date (e.g. 1222 → 12/2022)';
         }
       });
       return;
     }
     setState(() {
-      // Keep MM/yyyy when user/API entered month+year only.
-      final display = RegExp(r'^\d{1,2}[/\-.]\d{2,4}$').hasMatch(raw) &&
-              parsed.isNotEmpty
-          ? () {
-              final parts = parsed.split('/');
-              return parts.length == 3 ? '${parts[1]}/${parts[2]}' : parsed;
-            }()
-          : parsed;
+      // Always store / show MFD & EXPIRY as MM/yyyy.
       ctrl.text = display;
       if (manuf) {
         line.manuf = display.isEmpty ? null : display;

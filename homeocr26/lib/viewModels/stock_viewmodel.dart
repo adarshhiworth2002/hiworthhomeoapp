@@ -162,7 +162,7 @@ class StockViewModel extends ChangeNotifier {
     _descWindowStart = snapshot.descWindowStart;
     _sessionId = snapshot.sessionId;
     sortField = StockSortField.stockId;
-    sortAscending = true;
+    sortAscending = false; // newest / highest stock number first
     searchQuery = '';
     error = '';
     statusText = '${items.length} loaded';
@@ -211,7 +211,7 @@ class StockViewModel extends ChangeNotifier {
   int _descWindowStart = 0;
 
   StockSortField sortField = StockSortField.stockId;
-  bool sortAscending = true;
+  bool sortAscending = false;
 
   /// When set, search UI shows this list (medicine-name prefix matches only).
   List<StockItemModel> _searchHits = const [];
@@ -294,7 +294,7 @@ class StockViewModel extends ChangeNotifier {
     final loginModel = Provider.of<LoginViewmodel>(context, listen: false);
     _sessionId = loginModel.sessionId ?? '';
     sortField = StockSortField.stockId;
-    sortAscending = true;
+    sortAscending = false; // highest stock number first
     if (!silent) {
       searchQuery = '';
       _searchHits = const [];
@@ -342,49 +342,32 @@ class StockViewModel extends ChangeNotifier {
   }
 
   Future<void> _loadFirstPageByStockId(int generation) async {
-    // 1) Prefer server order by stock id ascending (lowest id first).
+    // Highest stock number first (descending) — matches website "new at top".
     final ordered = await _fetchPage(
       generation: generation,
-      params: _idAscParams(offset: 0),
+      params: _idDescParams(offset: 0),
     );
     if (generation != _fetchGeneration) return;
 
-    if (ordered.items.isNotEmpty && _looksLikeOldestFirst(ordered.items)) {
-      _useDescTail = false;
-      items = _sortedByStockId(ordered.items);
-      _ascOffset = ordered.items.length;
-      hasMore = ordered.items.length >= pageSize;
-      if (kDebugMode) {
-        debugPrint(
-          'stock id-asc ok first=${items.first.stockId} '
-          'last=${items.last.stockId}',
-        );
-      }
-      return;
-    }
-
-    // 2) API returns newest-first. Show that page NOW, then refine to id order.
-    _useDescTail = false;
-    final newestPage = ordered.items.isNotEmpty
+    final page = ordered.items.isNotEmpty
         ? ordered
         : await _fetchPage(
             generation: generation,
             params: _plainParams(offset: 0),
           );
     if (generation != _fetchGeneration) return;
-    if (newestPage.items.isEmpty) return;
+    if (page.items.isEmpty) return;
 
-    items = List<StockItemModel>.from(newestPage.items);
-    _ascOffset = newestPage.items.length;
-    hasMore = newestPage.items.length >= pageSize;
-    loading = false;
-    initialLoadDone = true;
-    refiningOrder = true;
-    statusText = 'Sorting by stock id…';
-    notifyListeners();
-    _saveSnapshot();
-
-    await _refineToIdOrder(generation, newestPage);
+    _useDescTail = false;
+    items = _sortedByStockId(page.items);
+    _ascOffset = page.items.length;
+    hasMore = page.items.length >= pageSize;
+    if (kDebugMode && items.isNotEmpty) {
+      debugPrint(
+        'stock id-desc ok first=${items.first.stockId} '
+        'last=${items.last.stockId}',
+      );
+    }
   }
 
   /// After provisional newest page is visible, find catalog end and swap to
@@ -542,7 +525,7 @@ class StockViewModel extends ChangeNotifier {
       } else {
         final page = await _fetchPage(
           generation: generation,
-          params: _idAscParams(offset: _ascOffset),
+          params: _idDescParams(offset: _ascOffset),
         );
         if (generation != _fetchGeneration) return;
         if (page.items.isEmpty) {
@@ -667,7 +650,20 @@ class StockViewModel extends ChangeNotifier {
       'sort_order': 'asc',
       'order_by': 'id',
       'ascending': true,
-      // Also send display-id keys some Odoo flutter APIs use.
+      'order_field': 'stock_display_id',
+    };
+  }
+
+  Map<String, dynamic> _idDescParams({required int offset}) {
+    return {
+      'get_all': false,
+      'limit': pageSize,
+      'offset': offset,
+      'order': 'id desc',
+      'sort_by': 'id',
+      'sort_order': 'desc',
+      'order_by': 'id',
+      'ascending': false,
       'order_field': 'stock_display_id',
     };
   }
@@ -682,7 +678,8 @@ class StockViewModel extends ChangeNotifier {
 
   List<StockItemModel> _sortedByStockId(List<StockItemModel> page) {
     final list = List<StockItemModel>.from(page);
-    list.sort((a, b) => (a.stockId ?? 0).compareTo(b.stockId ?? 0));
+    // Descending stock number (newest / highest id first).
+    list.sort((a, b) => (b.stockId ?? 0).compareTo(a.stockId ?? 0));
     return list;
   }
 
@@ -700,7 +697,6 @@ class StockViewModel extends ChangeNotifier {
         added++;
       }
     }
-    // Keep overall list ordered by stock id ascending.
     items = _sortedByStockId(items);
     rememberNamesFromItems(page);
     return added;

@@ -191,6 +191,9 @@ class _MasterNamePickBodyState extends State<_MasterNamePickBody> {
                 child: TextField(
                   autofocus: true,
                   controller: _controller,
+                  autofillHints: const <String>[],
+                  enableSuggestions: false,
+                  autocorrect: false,
                   onChanged: (v) {
                     setState(() {});
                     _scheduleRemote(v);

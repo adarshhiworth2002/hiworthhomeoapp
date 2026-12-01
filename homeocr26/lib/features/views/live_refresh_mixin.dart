@@ -4,7 +4,8 @@ import 'package:flutter/widgets.dart';
 
 import '../services/live_data_sync.dart';
 
-/// Mix into list screens so they silently re-fetch while open / on resume.
+/// Mix into list screens so they re-fetch once on resume (and optionally once
+/// after open). Pass [interval] only if a screen truly needs periodic polling.
 mixin LiveRefreshMixin<T extends StatefulWidget> on State<T> {
   Timer? _liveRefreshTimer;
   AppLifecycleListener? _liveRefreshLifecycle;
@@ -12,6 +13,7 @@ mixin LiveRefreshMixin<T extends StatefulWidget> on State<T> {
   bool _liveRefreshStopped = false;
 
   /// Call from initState after the first load is scheduled.
+  /// Default: resume-only (no timer). Saved lists are not re-polled forever.
   void startLiveRefresh(
     Future<void> Function() refresh, {
     Duration? interval,
@@ -21,10 +23,13 @@ mixin LiveRefreshMixin<T extends StatefulWidget> on State<T> {
       onResume: () => unawaited(_runLiveRefresh(refresh)),
     );
     _liveRefreshTimer?.cancel();
-    _liveRefreshTimer = Timer.periodic(
-      interval ?? LiveDataSync.pollInterval,
-      (_) => unawaited(_runLiveRefresh(refresh)),
-    );
+    _liveRefreshTimer = null;
+    if (interval != null) {
+      _liveRefreshTimer = Timer.periodic(
+        interval,
+        (_) => unawaited(_runLiveRefresh(refresh)),
+      );
+    }
     if (immediate) {
       // Never refresh synchronously from initState — notifyListeners during
       // build crashes Provider / Tooltip tickers.

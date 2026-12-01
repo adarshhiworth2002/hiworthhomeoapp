@@ -146,8 +146,10 @@ class _StockDetailPageState extends State<StockDetailPage> {
     _companyCtrl.text = _item.company ?? '';
     _groupCtrl.text = _item.group ?? '';
     _batchCtrl.text = _item.batch ?? '';
-    _mfdCtrl.text = _item.mfd ?? '';
-    _expCtrl.text = _item.exp ?? '';
+    _mfdCtrl.text =
+        StockDateParser.toMonthYearDisplay(_item.mfd) ?? (_item.mfd ?? '');
+    _expCtrl.text =
+        StockDateParser.toMonthYearDisplay(_item.exp) ?? (_item.exp ?? '');
     _mfdError = null;
     _expError = null;
     _rackCtrl.text = _item.rack ?? '';
@@ -351,11 +353,11 @@ class _StockDetailPageState extends State<StockDetailPage> {
   }
 
   bool _commitDate(TextEditingController controller, String label) {
-    final parsed = StockDateParser.tryParse(controller.text);
+    final parsed = StockDateParser.toMonthYearDisplay(controller.text);
     final isMfd = identical(controller, _mfdCtrl);
-    if (parsed == null) {
+    if (parsed == null || parsed.isEmpty) {
       final msg =
-          'Enter a valid $label. Use MMYY (e.g. 0722 → 01/07/2022) or a full date.';
+          'Enter a valid $label. Use MMYY (e.g. 0722 → 07/2022) or MM/YYYY.';
       setState(() {
         if (isMfd) {
           _mfdError = msg;
@@ -537,20 +539,28 @@ class _StockDetailPageState extends State<StockDetailPage> {
       return;
     }
 
+    // Android password autofill sometimes lands in master text fields.
+    String scrubMaster(String raw) {
+      final t = raw.trim();
+      if (t.isEmpty) return '';
+      if (t.toLowerCase() == pass.trim().toLowerCase()) return '';
+      return t;
+    }
+
     if (widget.isNew) {
       final saved = await FlutterStockWebApi.createEntry(
         email: email,
         password: pass,
         apiToken: login.sessionId,
         medicine: medicine,
-        potency: _potencyCtrl.text,
-        packing: _packingCtrl.text,
-        company: _companyCtrl.text,
-        group: _groupCtrl.text,
+        potency: scrubMaster(_potencyCtrl.text),
+        packing: scrubMaster(_packingCtrl.text),
+        company: scrubMaster(_companyCtrl.text),
+        group: scrubMaster(_groupCtrl.text),
         batch: _batchCtrl.text,
         mfd: mfdApi,
         exp: expApi,
-        rack: _rackCtrl.text,
+        rack: scrubMaster(_rackCtrl.text),
         hsn: _hsnCtrl.text,
         qty: itemQty ?? stockQty,
         mrp: _parseNum(_mrpCtrl.text),
@@ -584,14 +594,14 @@ class _StockDetailPageState extends State<StockDetailPage> {
       apiToken: login.sessionId,
       entryStockId: entryId,
       medicine: medicine,
-      potency: _potencyCtrl.text,
-      packing: _packingCtrl.text,
-      company: _companyCtrl.text,
-      group: _groupCtrl.text,
+      potency: scrubMaster(_potencyCtrl.text),
+      packing: scrubMaster(_packingCtrl.text),
+      company: scrubMaster(_companyCtrl.text),
+      group: scrubMaster(_groupCtrl.text),
       batch: _batchCtrl.text,
       mfd: mfdApi,
       exp: expApi,
-      rack: _rackCtrl.text,
+      rack: scrubMaster(_rackCtrl.text),
       hsn: _hsnCtrl.text,
       itemQty: itemQty,
       stock: stockQty,
@@ -810,8 +820,16 @@ class _StockDetailPageState extends State<StockDetailPage> {
                     onCommit: () => _commitDate(_expCtrl, 'Expiry date'),
                   ),
                 ] else ...[
-                  _Meta('Mfd', _item.mfd ?? '—'),
-                  _Meta('Exp', _item.exp ?? '—'),
+                  _Meta(
+                    'Mfd',
+                    StockDateParser.toMonthYearDisplay(_item.mfd) ??
+                        (_item.mfd ?? '—'),
+                  ),
+                  _Meta(
+                    'Exp',
+                    StockDateParser.toMonthYearDisplay(_item.exp) ??
+                        (_item.exp ?? '—'),
+                  ),
                 ],
                 _dropdownOrMeta(
                   'Rack',
@@ -1070,7 +1088,7 @@ class _DateField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return _EditField(
-      label: '$label (MMYY or full date)',
+      label: '$label (MM/YYYY)',
       controller: controller,
       keyboardType: TextInputType.number,
       textInputAction: TextInputAction.next,
@@ -1113,6 +1131,11 @@ class _EditField extends StatelessWidget {
           keyboardType: keyboardType,
           textInputAction: textInputAction ?? TextInputAction.next,
           readOnly: readOnly,
+          // Prevent Android autofill from dumping the login password into
+          // stock master / date fields (was creating masters named "password").
+          autofillHints: const <String>[],
+          enableSuggestions: false,
+          autocorrect: false,
           style: TextStyle(
             color: readOnly ? stockTextMuted : stockText,
             fontSize: 15,

@@ -37,23 +37,29 @@ class _PaymentBookPageState extends State<PaymentBookPage>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(() async {
-        // Paint cache first (or show loader), then force a fast server refresh.
+        // Paint today's cache immediately so Credit Unpaid/Paid colour taps
+        // work before the network round-trip finishes.
         await _viewModel.fetch(
           context,
           applyFilter: PaymentBookFilter.today(),
         );
         if (!mounted) return;
-        await _viewModel.fetch(
-          context,
-          forceRefresh: true,
-          silent: true,
+        unawaited(
+          _viewModel.fetch(
+            context,
+            forceRefresh: true,
+            silent: true,
+          ),
         );
       }());
     });
+    // Live pull on open (above) + again when app resumes — no background poll.
     startLiveRefresh(
-      () => _viewModel.fetch(context, forceRefresh: true, silent: true),
+      () async {
+        if (!mounted) return;
+        await _viewModel.fetch(context, forceRefresh: true, silent: true);
+      },
       immediate: false,
-      interval: const Duration(seconds: 8),
     );
   }
 
@@ -108,7 +114,9 @@ class _PaymentBookPageState extends State<PaymentBookPage>
       return;
     }
 
+    // Keep the sheet dates on screen immediately — do not wait for fetch.
     _viewModel.applyFilter(result.filter);
+    if (mounted) setState(() {});
     unawaited(
       _viewModel.fetch(
         context,
@@ -160,8 +168,9 @@ class _PaymentBookPageState extends State<PaymentBookPage>
             }
 
             final filtered = _statusFiltered(model.visibleInvoices);
+            // Footer count must match visible cards (filter sheet + colour).
             final includeCancel = _styleFilter == PaymentBookRowStyle.cancel ||
-                (_styleFilter == null && _statusFilter != 'all');
+                _styleFilter == null;
             final netTotal = InvoiceSummaryModel.sumTotals(
               filtered,
               includeCancel: includeCancel,
@@ -170,12 +179,7 @@ class _PaymentBookPageState extends State<PaymentBookPage>
               filtered,
               includeCancel: includeCancel,
             );
-            final netCount = includeCancel
-                ? filtered.length
-                : InvoiceSummaryModel.countBills(
-                    filtered,
-                    includeCancel: false,
-                  );
+            final netCount = filtered.length;
 
             return Column(
               children: [

@@ -65,18 +65,23 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
 
       var invoices = results[0] as List<InvoiceSummaryModel>;
       var loadedSummary = results[1] as EmployeePerformanceSummary;
-      if (loadedSummary.apiEmployees.isEmpty) {
-        final web = await _loadWorkersWithStatsFromWebsite(loginModel);
-        if (web.workers.isNotEmpty) {
-          loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
-          invoices = _mergeInvoiceLists(invoices, web.billsByWorker);
-        }
-      } else if (_missingWorkMinutes(loadedSummary.apiEmployees)) {
+      // Website worker bills (today) + timer-log durations are the source of
+      // truth for Bills Completed / Avg Work Time — Flutter API undercounts
+      // posted-only invoices (e.g. 5 vs ~19–20 on /employee-performance/…/bills).
+      final web = await _loadWorkersWithStatsFromWebsite(loginModel);
+      if (web.workers.isNotEmpty) {
+        loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
+        invoices = _mergeInvoiceLists(invoices, web.billsByWorker);
+      } else if (loadedSummary.apiEmployees.isNotEmpty) {
         loadedSummary = await _mergeKpiWorkMinutesFromWebsite(
           loginModel,
           loadedSummary,
         );
       }
+      loadedSummary = await _mergeTimerLogStatsFromWebsite(
+        loginModel,
+        loadedSummary,
+      );
       _sharedSummary = loadedSummary;
       _sharedEmployees = _mergeEmployees(loadedSummary, invoices);
       _sharedLoadedAt = DateTime.now();
@@ -147,24 +152,26 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
       // 1) Summary first — KPIs / employee rows show quickly.
       var loadedSummary = await _loadSummaryFromApi(webApi, sessionId);
       if (_disposed) return;
-      // Flutter API often returns empty workers while the website list has
-      // people (e.g. KIRAN, Pharmacy Admin). Fill from website HTML + bills.
-      // Work minutes live on `/employee-performance/kpi` chart JSON.
+      // Website `/employee-performance/{id}/bills` today count + timer-logs
+      // Duration averages. Flutter API `invoice_count` is posted-only (too low).
       Map<int, List<InvoiceSummaryModel>> webBills = const {};
-      if (loadedSummary.apiEmployees.isEmpty) {
-        final web = await _loadWorkersWithStatsFromWebsite(loginModel);
-        if (_disposed) return;
-        if (web.workers.isNotEmpty) {
-          loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
-          webBills = web.billsByWorker;
-        }
-      } else if (_missingWorkMinutes(loadedSummary.apiEmployees)) {
+      final web = await _loadWorkersWithStatsFromWebsite(loginModel);
+      if (_disposed) return;
+      if (web.workers.isNotEmpty) {
+        loadedSummary = _summaryWithWebWorkers(loadedSummary, web.workers);
+        webBills = web.billsByWorker;
+      } else if (loadedSummary.apiEmployees.isNotEmpty) {
         loadedSummary = await _mergeKpiWorkMinutesFromWebsite(
           loginModel,
           loadedSummary,
         );
         if (_disposed) return;
       }
+      loadedSummary = await _mergeTimerLogStatsFromWebsite(
+        loginModel,
+        loadedSummary,
+      );
+      if (_disposed) return;
       summary = loadedSummary;
       final cachedInvoices = PaymentHistoryService.cachedInvoices;
       final seedInvoices = _mergeInvoiceLists(
@@ -358,6 +365,54 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
         final toDay = DateTime(dateTo.year, dateTo.month, dateTo.day);
         if (day.isBefore(fromDay) || day.isAfter(toDay)) continue;
         put(inv);
+      }
+    }
+
+    // Website `/…/bills` often 404s (wrong Flutter API worker id). Fall back to
+    // invoice list for the date range so Completed Today / filters still work.
+    final needFallback = byKey.isEmpty ||
+        (nameKey.isEmpty &&
+            summary.billsCompletedToday > 0 &&
+            byKey.length < summary.billsCompletedToday);
+    if (needFallback) {
+      try {
+        final loginModel =
+            Provider.of<LoginViewmodel>(context, listen: false);
+        final sessionId = loginModel.sessionId;
+        if (sessionId != null && sessionId.isNotEmpty) {
+          final invoices = await _loadInvoices(sessionId);
+          final fromDay =
+              DateTime(dateFrom.year, dateFrom.month, dateFrom.day);
+          final toDay = DateTime(dateTo.year, dateTo.month, dateTo.day);
+          for (final inv in invoices) {
+            if (nameKey.isNotEmpty) {
+              final billed = (inv.billedBy ?? '').trim().toLowerCase();
+              // Without billed_by we cannot safely attribute to one worker.
+              if (billed.isEmpty || billed != nameKey) continue;
+            }
+            if (!InvoiceSeriesFilter.isArSeries(
+              invoiceNumber: inv.invoiceNumber,
+              displayNumber: inv.displayNumber,
+              sequencePrefix: inv.sequencePrefix,
+            )) {
+              continue;
+            }
+            final day = CalendarDate.parse(inv.invoiceDate);
+            if (day == null) continue;
+            if (day.isBefore(fromDay) || day.isAfter(toDay)) continue;
+            put(inv);
+          }
+          if (kDebugMode) {
+            debugPrint(
+              'fetchBillsCompletedInRange: invoice fallback '
+              '→ ${byKey.length} (kpi=${summary.billsCompletedToday})',
+            );
+          }
+        }
+      } catch (e, s) {
+        if (kDebugMode) {
+          debugPrint('fetchBillsCompletedInRange fallback: $e\n$s');
+        }
       }
     }
 
@@ -594,39 +649,18 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
   ) {
     final todayTotal =
         workers.fold<int>(0, (sum, w) => sum + w.billsToday);
-    final avgMinutes = _averageWorkMinutes(workers);
+    // Prefer website worker "today" bill lists over Flutter posted-only count.
     return base.copyWith(
       apiEmployees: workers,
-      employeeCount: base.employeeCount > 0 ? base.employeeCount : workers.length,
-      homeCount: base.homeCount > 0 ? base.homeCount : workers.length,
+      employeeCount: workers.isNotEmpty ? workers.length : base.employeeCount,
+      homeCount: todayTotal > 0 ? todayTotal : base.homeCount,
       billsCompletedToday:
-          base.billsCompletedToday > 0 ? base.billsCompletedToday : todayTotal,
-      avgWorkTimeToday: (base.avgWorkTimeToday == null ||
-              base.avgWorkTimeToday!.isEmpty ||
-              base.avgWorkTimeToday == '00:00')
-          ? _formatMinutesAsHhMm(avgMinutes)
-          : base.avgWorkTimeToday,
+          todayTotal > 0 ? todayTotal : base.billsCompletedToday,
+      // Rebuild KPI cards from the corrected counts / avg.
+      kpiCards: const [],
+      // Avg work time filled from timer-logs (MM:SS) in a later merge.
+      avgWorkTimeToday: base.avgWorkTimeToday,
     );
-  }
-
-  static bool _missingWorkMinutes(List<EmployeePerformanceRow> rows) {
-    if (rows.isEmpty) return true;
-    return rows.every((r) => r.workMinutesTotal <= 0);
-  }
-
-  static double _averageWorkMinutes(List<EmployeePerformanceRow> workers) {
-    if (workers.isEmpty) return 0;
-    final sum =
-        workers.fold<double>(0, (s, w) => s + w.workMinutesTotal);
-    return sum / workers.length;
-  }
-
-  static String _formatMinutesAsHhMm(double minutes) {
-    if (minutes <= 0) return '00:00';
-    final total = minutes.round();
-    final h = total ~/ 60;
-    final m = total % 60;
-    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
   }
 
   static Future<EmployeePerformanceSummary> _mergeKpiWorkMinutesFromWebsite(
@@ -654,25 +688,59 @@ class EmployeePerformanceViewModel extends ChangeNotifier {
       final merged = base.apiEmployees.map((emp) {
         final chart = byId[emp.workerId ?? emp.id] ??
             byName[emp.displayName.trim().toLowerCase()];
-        if (chart == null || chart.workMinutes <= 0) return emp;
+        if (chart == null) return emp;
+        // Prefer KPI chart worker id — Flutter API ids often 404 on /bills.
+        final chartId = chart.id > 0 ? chart.id : null;
+        final minutes = chart.workMinutes;
+        if (minutes <= 0 && chartId == null) return emp;
         return emp.copyWith(
-          workMinutesTotal: chart.workMinutes,
-          avgWorkMinutesToday: chart.workMinutes,
-          avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
+          workerId: chartId ?? emp.workerId,
+          id: chartId ?? emp.id,
+          // Cumulative chart minutes for graphs only — not avg MM:SS.
+          workMinutesTotal:
+              minutes > 0 ? minutes : emp.workMinutesTotal,
         );
       }).toList(growable: false);
 
-      final avgMinutes = _averageWorkMinutes(merged);
+      return base.copyWith(apiEmployees: merged);
+    } catch (e, s) {
+      if (kDebugMode) debugPrint('employee kpi work minutes: $e\n$s');
+      return base;
+    }
+  }
+
+  /// Avg Work Time (Today) from `/invoices/timer-logs` Done durations (MM:SS).
+  static Future<EmployeePerformanceSummary> _mergeTimerLogStatsFromWebsite(
+    LoginViewmodel loginModel,
+    EmployeePerformanceSummary base,
+  ) async {
+    final creds = await _webCredentials(loginModel);
+    if (creds.email.isEmpty || creds.password.isEmpty) return base;
+    try {
+      final stats = await EmployeePerformanceWebApi.fetchTodayTimerLogStats(
+        email: creds.email,
+        password: creds.password,
+        apiToken: creds.token,
+      );
+      if (stats == null) return base;
+
+      final mergedEmployees = base.apiEmployees.map((emp) {
+        final key = emp.displayName.trim().toLowerCase();
+        final avg = stats.byWorkerAvg[key];
+        if (avg == null || avg.isEmpty) return emp;
+        return emp.copyWith(avgWorkTimeToday: avg);
+      }).toList(growable: false);
+
       return base.copyWith(
-        apiEmployees: merged,
-        avgWorkTimeToday: (base.avgWorkTimeToday == null ||
-                base.avgWorkTimeToday!.isEmpty ||
-                base.avgWorkTimeToday == '00:00')
-            ? _formatMinutesAsHhMm(avgMinutes)
+        apiEmployees: mergedEmployees,
+        kpiCards: const [],
+        avgWorkTimeToday: (stats.avgWorkTime.isNotEmpty &&
+                stats.avgWorkTime != '00:00')
+            ? stats.avgWorkTime
             : base.avgWorkTimeToday,
       );
     } catch (e, s) {
-      if (kDebugMode) debugPrint('employee kpi work minutes: $e\n$s');
+      if (kDebugMode) debugPrint('employee timer-log stats: $e\n$s');
       return base;
     }
   }

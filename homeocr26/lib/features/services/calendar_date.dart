@@ -71,8 +71,8 @@ class CalendarDate {
       }
     }
 
-    // DD/MM/YYYY or D/M/YYYY (India app default).
-    final slash = RegExp(r'^(\d{1,2})/(\d{1,2})/(\d{4})');
+    // DD/MM/YYYY, D/M/YYYY, or dashed DD-MM-YYYY (India app default).
+    final slash = RegExp(r'^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})');
     final sm = slash.firstMatch(s);
     if (sm != null) {
       final a = int.parse(sm.group(1)!);

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../services/live_data_sync.dart';
 import '../services/prefix_search.dart';
 import '../../models/invoice_summary_model.dart';
 import '../../models/payment_book_model.dart';
@@ -39,11 +40,14 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
     _searchController = TextEditingController();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      unawaited(_viewModel.fetch(context, state: 'all'));
+      unawaited(
+        _viewModel.fetch(context, state: 'all', forceRefresh: true),
+      );
     });
+    // Live head refresh so website / Save bills appear without pull-to-refresh.
     startLiveRefresh(
       () => _viewModel.fetch(context, forceRefresh: true, silent: true),
-      interval: const Duration(seconds: 8),
+      interval: const Duration(seconds: 5),
       immediate: false,
     );
   }
@@ -213,18 +217,29 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
     // New bills are drafts — switch to Draft so the user can see them.
     if (saved == true) {
       _searchController.clear();
-      setState(() => _searchQuery = '');
-      // Instant only: bill page already upserted Dis% + expense totals.
-      // Skip network forceRefresh — it was adding multi-second lag after save.
-      await _viewModel.fetch(
-        this.context,
-        state: 'draft',
-        forceRefresh: false,
+      setState(() {
+        _searchQuery = '';
+      });
+      // Local upsert already painted the bill — show it now; refresh in bg.
+      // Skip LiveDataSync here: it re-runs home+payment-book and delayed the
+      // Credit Unpaid/Paid colour filter while duplicate fetches stacked.
+      _viewModel.setSelectedState('draft');
+      unawaited(
+        _viewModel.fetch(
+          this.context,
+          state: 'draft',
+          forceRefresh: true,
+          silent: true,
+        ),
       );
       return;
     }
+    // Edit page pauses LiveDataSync — pull live invoices as soon as we return.
+    unawaited(LiveDataSync.syncNow());
     // Discard / back: force a fresh catalog so deleted drafts disappear.
-    await _viewModel.fetch(this.context, forceRefresh: true);
+    unawaited(
+      _viewModel.fetch(this.context, forceRefresh: true, silent: true),
+    );
   }
 
   Widget _buildBody(
@@ -301,8 +316,12 @@ class _CustomerInvoiceListPageState extends State<CustomerInvoiceListPage>
             onTap: () async {
               await openInvoiceDetail(context, item);
               if (!mounted) return;
-              // Detail load upserts Dis% + expense totals into the catalog.
-              await _viewModel.fetch(this.context, forceRefresh: false);
+              // Detail / website edits — pull live head when returning.
+              await _viewModel.fetch(
+                this.context,
+                forceRefresh: true,
+                silent: true,
+              );
             },
           );
         },

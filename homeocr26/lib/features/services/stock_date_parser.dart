@@ -1,17 +1,53 @@
 /// Parse MFD / expiry shortcuts used on stock create/edit.
 ///
-/// - `1222` → `01/12/2022` (day defaults to 1 when month+year is entered)
-/// - `0722` → `01/07/2022`
-/// - `722` is invalid (month must be two digits)
-/// Full dates like `15/12/2022` are kept when valid (shown as `15/12/2022`).
+/// UI always shows **month/year only**:
+/// - `1222` → `12/2022`
+/// - `07/22` → `07/2022`
+/// - `15/12/2022` → `12/2022` (day discarded for display)
+/// Full `dd/mm/yyyy` is still accepted as input; [toApiDate] keeps day 1 when
+/// only month/year was entered.
 class StockDateParser {
   const StockDateParser._();
 
+  /// Internal canonical `dd/mm/yyyy` used by [tryParse] / [toApiDate].
   static String formatDisplay(DateTime date) {
     final d = date.day.toString().padLeft(2, '0');
     final m = date.month.toString().padLeft(2, '0');
     final y = date.year.toString().padLeft(4, '0');
     return '$d/$m/$y';
+  }
+
+  /// Pharmacy MFD / EXPIRY display: `MM/yyyy` (no day).
+  static String formatMonthYear(DateTime date) {
+    final m = date.month.toString().padLeft(2, '0');
+    final y = date.year.toString().padLeft(4, '0');
+    return '$m/$y';
+  }
+
+  /// Parse any supported date input and return `MM/yyyy` (or null if invalid).
+  static String? toMonthYearDisplay(String? raw) {
+    final trimmed = (raw ?? '').trim();
+    if (trimmed.isEmpty) return null;
+    final parsed = tryParse(trimmed);
+    if (parsed == null || parsed.isEmpty) {
+      // Already month/year-shaped but unparsable → keep raw when it looks right.
+      if (RegExp(r'^\d{1,2}[/\-.]\d{2,4}$').hasMatch(trimmed)) {
+        final parts = trimmed.split(RegExp(r'[/\-.]'));
+        final m = (parts[0]).padLeft(2, '0');
+        var y = parts[1];
+        if (y.length == 2) {
+          final yi = int.tryParse(y) ?? 0;
+          y = (yi >= 70 ? 1900 + yi : 2000 + yi).toString();
+        }
+        return '$m/$y';
+      }
+      return null;
+    }
+    final parts = parsed.split('/');
+    if (parts.length == 3) {
+      return '${parts[1].padLeft(2, '0')}/${parts[2]}';
+    }
+    return parsed;
   }
 
   /// Returns a display date, empty string if blank, or null if invalid.

@@ -80,8 +80,13 @@ class PaymentBookFilter {
   }
 
   bool matches(InvoiceSummaryModel item) {
-    if (hasDateRange && !_inDateRange(item.invoiceDate, dateFrom, dateTo)) {
-      return false;
+    if (hasDateRange) {
+      // Prefer invoice_date; fall back to create datetime so newest drafts
+      // (website Payment Book) are not dropped when invoice_date is blank.
+      final raw = (item.invoiceDate ?? '').trim().isNotEmpty
+          ? item.invoiceDate
+          : item.createdAt;
+      if (!_inDateRange(raw, dateFrom, dateTo)) return false;
     }
     if (hasCustomer && !_matchesCustomer(item, customerQuery)) {
       return false;
@@ -91,11 +96,11 @@ class PaymentBookFilter {
     }
     if (hasCustomerType) {
       if (customerType == PaymentBookCustomerType.credit &&
-          !item.isCreditCustomer) {
+          !item.isCreditPaymentMode) {
         return false;
       }
       if (customerType == PaymentBookCustomerType.normal &&
-          item.isCreditCustomer) {
+          item.isCreditPaymentMode) {
         return false;
       }
       if (customerType == PaymentBookCustomerType.b2b &&
@@ -178,7 +183,9 @@ class PaymentBookFilter {
   static bool _inDateRange(String? raw, DateTime? from, DateTime? to) {
     if (from == null && to == null) return true;
     final day = CalendarDate.parse(raw);
-    if (day == null) return false;
+    // Keep API rows with blank/odd dates — dropping them caused bill-count
+    // mismatches while footer totals still looked "right" from other rows.
+    if (day == null) return true;
     if (from != null) {
       final start = DateTime(from.year, from.month, from.day);
       if (day.isBefore(start)) return false;
@@ -280,10 +287,10 @@ enum PaymentBookRowStyle {
   /// Walk-in / no customer name.
   walkIn,
 
-  /// Credit customer with open / unpaid balance.
+  /// Payment mode Credit + open / draft / unpaid.
   creditOpen,
 
-  /// Credit customer payment completed.
+  /// Payment mode Credit + paid.
   creditPaid,
 
   /// Draft invoice.
@@ -298,6 +305,21 @@ enum PaymentBookRowStyle {
 
 extension PaymentBookInvoiceStyle on InvoiceSummaryModel {
   bool get isWalkInCustomer => isWalkInOrNamelessCustomer;
+
+  /// Payment mode is Credit (website / Flutter API `payment_mode`).
+  bool get isCreditPaymentMode {
+    final mode = (paymentMode ?? '').toLowerCase().trim();
+    if (mode.contains('credit')) return true;
+    // Explicit non-credit modes win over a stale isCreditCustomer flag.
+    if (mode.contains('cash') ||
+        mode.contains('upi') ||
+        mode.contains('card') ||
+        mode.contains('cheque') ||
+        mode.contains('bank')) {
+      return false;
+    }
+    return isCreditCustomer;
+  }
 
   bool get isDraftInvoice {
     final move = (moveState ?? '').toLowerCase().trim();
@@ -314,14 +336,32 @@ extension PaymentBookInvoiceStyle on InvoiceSummaryModel {
   }
 
   bool get isPaidInvoice {
-    if (isPaid) return true;
     final payment = (paymentState ?? '').toLowerCase().trim();
     final raw = (status ?? '').toLowerCase().trim();
-    if (payment == 'paid' || raw == 'paid' || raw == 'payment done') {
+    final norm = raw.replaceAll('_', ' ').replaceAll('-', ' ');
+    // Explicit unpaid / partial never count as paid (NOT_PAID contains "paid").
+    if (payment == 'not_paid' ||
+        payment == 'partial' ||
+        payment == 'in_payment' ||
+        norm.contains('not paid') ||
+        norm == 'unpaid' ||
+        norm.contains('partial')) {
+      return false;
+    }
+    // Outstanding balance is unpaid even when status scrape is blank.
+    final bal = balance;
+    if (bal != null && bal > 0.0001) return false;
+    if (isPaid) return true;
+    if (payment == 'paid' ||
+        norm == 'paid' ||
+        norm == 'payment done' ||
+        norm == 'fully paid') {
       return true;
     }
-    final bal = balance;
-    if (bal != null && bal <= 0.0001 && !isDraftInvoice && !isCancelledInvoice) {
+    if (bal != null &&
+        bal <= 0.0001 &&
+        !isDraftInvoice &&
+        !isCancelledInvoice) {
       return true;
     }
     return sectionKey == 'paid';
@@ -329,14 +369,22 @@ extension PaymentBookInvoiceStyle on InvoiceSummaryModel {
 
   PaymentBookRowStyle get paymentBookRowStyle {
     if (isCancelledInvoice) return PaymentBookRowStyle.cancel;
-    // Draft wins (website greys draft rows even when name is blank).
-    if (isDraftInvoice) return PaymentBookRowStyle.draft;
-    if (isWalkInCustomer) return PaymentBookRowStyle.walkIn;
-    if (isCreditCustomer) {
+
+    // Credit by payment mode (website colour legend):
+    //   outstanding balance / unpaid / partial / draft → Credit Unpaid
+    //   settled paid → Credit Paid
+    if (isCreditPaymentMode) {
+      final bal = balance ?? 0;
+      if (bal > 0.0001) return PaymentBookRowStyle.creditOpen;
+      if (isDraftInvoice) return PaymentBookRowStyle.creditOpen;
       return isPaidInvoice
           ? PaymentBookRowStyle.creditPaid
           : PaymentBookRowStyle.creditOpen;
     }
+
+    // Non-credit drafts keep the Draft colour.
+    if (isDraftInvoice) return PaymentBookRowStyle.draft;
+    if (isWalkInCustomer) return PaymentBookRowStyle.walkIn;
     return PaymentBookRowStyle.normal;
   }
 
@@ -349,10 +397,15 @@ extension PaymentBookInvoiceStyle on InvoiceSummaryModel {
   String get displayPaymentBookName => listCustomerLabel;
 
   String get displayPaymentBookDate {
-    final parsed = CalendarDate.parse(invoiceDate);
+    final parsed = CalendarDate.parse(invoiceDate) ??
+        CalendarDate.parse(createdAt) ??
+        CalendarDate.parse(createDateDisplay);
     if (parsed != null) return CalendarDate.dmy(parsed);
-    final raw = (invoiceDate ?? '').trim();
-    return raw.isEmpty ? '—' : raw;
+    final raw = (invoiceDate ?? createdAt ?? createDateDisplay ?? '').trim();
+    if (raw.isEmpty) return '—';
+    // Strip time portion for display when parse failed.
+    final space = raw.indexOf(' ');
+    return space > 0 ? raw.substring(0, space) : raw;
   }
 }
 

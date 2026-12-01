@@ -180,6 +180,7 @@ class QrData {
         'expiry',
         'expiry_date',
         'exp_date',
+        'exp_date_display',
         'exp',
         'expiration_date',
         'expire_date',
@@ -217,6 +218,7 @@ class QrData {
       mfd: _firstNonEmptyString(json, const [
         'mfd',
         'mfd_date',
+        'mfd_date_display',
         'manufacturing_date',
         'manufacture_date',
         'manuf_date',

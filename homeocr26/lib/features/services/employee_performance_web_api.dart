@@ -127,8 +127,6 @@ class EmployeePerformanceWebApi {
             billsMonth: chart.invoiceCount,
             totalBills: chart.invoiceCount,
             workMinutesTotal: chart.workMinutes,
-            avgWorkMinutesToday: chart.workMinutes,
-            avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
           ),
         );
       }
@@ -166,24 +164,185 @@ class EmployeePerformanceWebApi {
     }
   }
 
+  /// Website `/invoices/timer-logs` — Done rows for [day] (default today).
+  /// Avg work time matches the Duration column (MM:SS), not KPI work_minutes totals.
+  static Future<EmployeeTimerDayStats?> fetchTodayTimerLogStats({
+    required String email,
+    required String password,
+    String? apiToken,
+    DateTime? day,
+  }) async {
+    final session = await _WebSession.open(
+      email: email,
+      password: password,
+      apiToken: apiToken,
+    );
+    if (session == null) return null;
+    try {
+      final target = day ?? DateTime.now();
+      final dayOnly = DateTime(target.year, target.month, target.day);
+      final logs = <EmployeeTimerLogRow>[];
+      // List is paginated (~20/page); pull a few pages to cover "today".
+      for (var page = 1; page <= 5; page++) {
+        final path = page <= 1
+            ? '/invoices/timer-logs'
+            : '/invoices/timer-logs?page=$page';
+        final html = await session.getHtml(path);
+        if (html == null || html.isEmpty) break;
+        final pageRows = parseTimerLogsHtml(html);
+        if (pageRows.isEmpty) break;
+        logs.addAll(pageRows);
+        if (pageRows.length < 15) break;
+      }
+
+      final todayLogs = <EmployeeTimerLogRow>[];
+      final byWorkerSecs = <String, List<int>>{};
+      for (final log in logs) {
+        if (!_timerLogOnDay(log, dayOnly)) continue;
+        if (!_timerLogDone(log.status)) continue;
+        final secs = _parseDurationToSeconds(log.duration);
+        if (secs == null || secs < 0) continue;
+        todayLogs.add(log);
+        final key = log.workedBy.trim().toLowerCase();
+        if (key.isNotEmpty) {
+          byWorkerSecs.putIfAbsent(key, () => []).add(secs);
+        }
+      }
+
+      if (todayLogs.isEmpty) {
+        return EmployeeTimerDayStats(
+          day: dayOnly,
+          doneCount: 0,
+          avgWorkTime: '00:00',
+          avgSeconds: 0,
+          byWorkerAvg: const {},
+        );
+      }
+
+      final allSecs = todayLogs
+          .map((e) => _parseDurationToSeconds(e.duration) ?? 0)
+          .toList(growable: false);
+      final avgSecs =
+          allSecs.fold<int>(0, (s, v) => s + v) / allSecs.length;
+      final byWorkerAvg = <String, String>{};
+      byWorkerSecs.forEach((name, list) {
+        if (list.isEmpty) return;
+        final avg = list.fold<int>(0, (s, v) => s + v) / list.length;
+        byWorkerAvg[name] = _formatSecondsAsMmSs(avg.round());
+      });
+
+      final stats = EmployeeTimerDayStats(
+        day: dayOnly,
+        doneCount: todayLogs.length,
+        avgWorkTime: _formatSecondsAsMmSs(avgSecs.round()),
+        avgSeconds: avgSecs,
+        byWorkerAvg: byWorkerAvg,
+      );
+      if (kDebugMode) {
+        debugPrint(
+          'EmployeePerformanceWebApi: timer-logs today '
+          'done=${stats.doneCount} avg=${stats.avgWorkTime} '
+          'workers=${byWorkerAvg.entries.map((e) => '${e.key}:${e.value}').join(", ")}',
+        );
+      }
+      return stats;
+    } finally {
+      session.close();
+    }
+  }
+
+  /// Parses Cash/Credit Timer Logs table rows.
+  static List<EmployeeTimerLogRow> parseTimerLogsHtml(String html) {
+    final out = <EmployeeTimerLogRow>[];
+    final rowRe = RegExp(r'<tr[^>]*>([\s\S]*?)</tr>', caseSensitive: false);
+    final cellRe =
+        RegExp(r'<t[dh][^>]*>([\s\S]*?)</t[dh]>', caseSensitive: false);
+    for (final row in rowRe.allMatches(html)) {
+      final rowHtml = row.group(1) ?? '';
+      if (rowHtml.contains('<th') ||
+          rowHtml.toLowerCase().contains('invoice no')) {
+        continue;
+      }
+      final cells = cellRe
+          .allMatches(rowHtml)
+          .map((m) => _stripTags(m.group(1) ?? '').trim())
+          .where((t) => t.isNotEmpty)
+          .toList(growable: false);
+      if (cells.length < 7) continue;
+      out.add(
+        EmployeeTimerLogRow(
+          invoiceNo: cells[0],
+          invoiceRef: cells[1],
+          customer: cells[2],
+          workedBy: cells[3],
+          start: cells[4],
+          end: cells[5],
+          duration: cells[6],
+          status: cells.length > 7 ? cells[7] : '',
+        ),
+      );
+    }
+    return out;
+  }
+
+  static bool _timerLogDone(String? status) {
+    final s = (status ?? '').trim().toLowerCase();
+    return s == 'done' || s.contains('done') || s.contains('complete');
+  }
+
+  static bool _timerLogOnDay(EmployeeTimerLogRow log, DateTime day) {
+    for (final raw in [log.start, log.end]) {
+      final parsed = CalendarDate.parse(raw);
+      if (parsed == null) continue;
+      if (parsed.year == day.year &&
+          parsed.month == day.month &&
+          parsed.day == day.day) {
+        return true;
+      }
+      // Fallback: DD/MM/YYYY embedded in "01/12/2026 07:10:42 AM"
+      final m = RegExp(r'(\d{1,2})/(\d{1,2})/(\d{4})').firstMatch(raw);
+      if (m != null) {
+        final d = int.tryParse(m.group(1)!) ?? 0;
+        final mo = int.tryParse(m.group(2)!) ?? 0;
+        final y = int.tryParse(m.group(3)!) ?? 0;
+        if (y == day.year && mo == day.month && d == day.day) return true;
+      }
+    }
+    return false;
+  }
+
+  static int? _parseDurationToSeconds(String? raw) {
+    final t = (raw ?? '').trim();
+    if (t.isEmpty || t == '-' || t == '—') return null;
+    final m = RegExp(r'^(\d{1,3}):(\d{2})(?::(\d{2}))?$').firstMatch(t);
+    if (m == null) return null;
+    final a = int.tryParse(m.group(1)!) ?? 0;
+    final b = int.tryParse(m.group(2)!) ?? 0;
+    final c = m.group(3) != null ? (int.tryParse(m.group(3)!) ?? 0) : null;
+    // Website Duration column is MM:SS (e.g. 01:02). HH:MM:SS if 3 parts.
+    if (c != null) return a * 3600 + b * 60 + c;
+    return a * 60 + b;
+  }
+
+  static String _formatSecondsAsMmSs(int seconds) {
+    if (seconds <= 0) return '00:00';
+    final mm = seconds ~/ 60;
+    final ss = seconds % 60;
+    return '${mm.toString().padLeft(2, '0')}:${ss.toString().padLeft(2, '0')}';
+  }
+
   static EmployeePerformanceRow _withKpiMinutes(
     EmployeePerformanceRow row,
     EmployeeKpiChartRow? chart,
   ) {
     if (chart == null) return row;
+    // Keep totals for graphs; do NOT treat work_minutes as avg work time
+    // (chart stores cumulative minutes, e.g. 4396 — not MM:SS averages).
     return row.copyWith(
-      workMinutesTotal: chart.workMinutes,
-      avgWorkMinutesToday: chart.workMinutes,
-      avgWorkTimeToday: _formatMinutesAsHhMm(chart.workMinutes),
+      workMinutesTotal: chart.workMinutes > 0
+          ? chart.workMinutes
+          : row.workMinutesTotal,
     );
-  }
-
-  static String _formatMinutesAsHhMm(double minutes) {
-    if (minutes <= 0) return '00:00';
-    final total = minutes.round();
-    final h = total ~/ 60;
-    final m = total % 60;
-    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}';
   }
 
   /// Parses `#employee-performance-chart-data` JSON from the KPI page.
@@ -316,23 +475,36 @@ class EmployeePerformanceWebApi {
     final rows = <EmployeePerformanceRow>[];
     final seen = <String>{};
 
-    final paired = RegExp(
-      r'<td class="cell-strong">\s*([^<]+?)\s*</td>[\s\S]*?'
-      r'employee-performance/(\d+)/bills',
-      caseSensitive: false,
-    );
-    for (final m in paired.allMatches(html)) {
-      final name = _decodeHtml(m.group(1)?.trim() ?? '');
-      final id = int.tryParse(m.group(2) ?? '') ?? 0;
+    void add(String rawName, int id) {
+      final name = _decodeHtml(rawName.trim());
       final key = name.toLowerCase();
-      if (name.isEmpty || !seen.add(key)) continue;
+      if (name.isEmpty || id <= 0 || !seen.add(key)) return;
       rows.add(
         EmployeePerformanceRow(
           id: id,
           displayName: name,
-          workerId: id > 0 ? id : null,
+          workerId: id,
         ),
       );
+    }
+
+    // Name cell then bills link (common table layout).
+    final nameThenLink = RegExp(
+      r'<td class="cell-strong">\s*([^<]+?)\s*</td>[\s\S]*?'
+      r'employee-performance/(\d+)/bills',
+      caseSensitive: false,
+    );
+    for (final m in nameThenLink.allMatches(html)) {
+      add(m.group(1) ?? '', int.tryParse(m.group(2) ?? '') ?? 0);
+    }
+
+    // Bills link then name (or anchor text = name).
+    final linkThenName = RegExp(
+      r'employee-performance/(\d+)/bills[^>]*>\s*([^<]+?)\s*</a>',
+      caseSensitive: false,
+    );
+    for (final m in linkThenName.allMatches(html)) {
+      add(m.group(2) ?? '', int.tryParse(m.group(1) ?? '') ?? 0);
     }
 
     if (rows.isNotEmpty) return rows;
@@ -645,6 +817,59 @@ class _WebSession {
     }
   }
 
+  Map<String, int>? _workerIdByName;
+
+  /// Name → website worker id from `/employee-performance` links.
+  /// Flutter API `id` / `worker_id` often differs (404 on `/…/{id}/bills`).
+  Future<Map<String, int>> workerIdByName() async {
+    if (_workerIdByName != null) return _workerIdByName!;
+    final map = <String, int>{};
+    final html = await getHtml('/employee-performance');
+    if (html != null && html.isNotEmpty) {
+      for (final row in EmployeePerformanceWebApi.parseWorkersHtml(html)) {
+        final id = row.workerId ?? row.id;
+        final key = row.displayName.trim().toLowerCase();
+        if (id > 0 && key.isNotEmpty) map[key] = id;
+      }
+      // Catch hrefs the table regex might miss.
+      final hrefRe = RegExp(
+        r'employee-performance/(\d+)/bills',
+        caseSensitive: false,
+      );
+      for (final m in hrefRe.allMatches(html)) {
+        final id = int.tryParse(m.group(1) ?? '') ?? 0;
+        if (id <= 0) continue;
+        // Prefer name-paired entries already in [map]; keep id as fallback key.
+        map.putIfAbsent('id:$id', () => id);
+      }
+    }
+    if (kDebugMode) {
+      debugPrint(
+        'EmployeePerformanceWebApi: worker ids '
+        '${map.entries.where((e) => !e.key.startsWith('id:')).map((e) => '${e.key}->${e.value}').join(', ')}',
+      );
+    }
+    _workerIdByName = map;
+    return map;
+  }
+
+  Future<List<int>> _candidateWorkerIds(int workerId, String? workerName) async {
+    final out = <int>[];
+    final seen = <int>{};
+    void add(int id) {
+      if (id > 0 && seen.add(id)) out.add(id);
+    }
+
+    final nameKey = (workerName ?? '').trim().toLowerCase();
+    if (nameKey.isNotEmpty) {
+      final map = await workerIdByName();
+      final resolved = map[nameKey];
+      if (resolved != null) add(resolved);
+    }
+    add(workerId);
+    return out;
+  }
+
   Future<List<InvoiceSummaryModel>> getWorkerBills({
     required int workerId,
     String? workerName,
@@ -660,24 +885,39 @@ class _WebSession {
       qp['date_to'] = EmployeePerformanceWebApi._ymd(dateTo);
       qp['to'] = EmployeePerformanceWebApi._ymd(dateTo);
     }
-    final path = '/employee-performance/$workerId/bills';
     final query = qp.entries
         .map((e) => '${e.key}=${Uri.encodeQueryComponent(e.value)}')
         .join('&');
-    final uri = qp.isEmpty ? path : '$path?$query';
-    final html = await getHtml(uri);
-    if (html == null || html.isEmpty) return const [];
-    final bills = EmployeePerformanceWebApi.parseBillsHtml(
-      html,
-      billedBy: workerName,
-    );
-    if (kDebugMode) {
-      debugPrint(
-        'EmployeePerformanceWebApi: worker=$workerId bills=${bills.length} '
-        'range=${qp['date_from'] ?? "-"}..${qp['date_to'] ?? "-"}',
+
+    final candidates = await _candidateWorkerIds(workerId, workerName);
+    for (final id in candidates) {
+      final path = '/employee-performance/$id/bills';
+      final uri = qp.isEmpty ? path : '$path?$query';
+      final html = await getHtml(uri);
+      if (html == null || html.isEmpty) {
+        if (kDebugMode) {
+          debugPrint(
+            'EmployeePerformanceWebApi: bills miss id=$id '
+            '(tried name=${workerName ?? "-"})',
+          );
+        }
+        continue;
+      }
+      final bills = EmployeePerformanceWebApi.parseBillsHtml(
+        html,
+        billedBy: workerName,
       );
+      if (kDebugMode) {
+        debugPrint(
+          'EmployeePerformanceWebApi: worker=$id bills=${bills.length} '
+          'range=${qp['date_from'] ?? "-"}..${qp['date_to'] ?? "-"} '
+          'name=${workerName ?? "-"}',
+        );
+      }
+      // Valid page (even 0 rows) — stop trying other ids.
+      return bills;
     }
-    return bills;
+    return const [];
   }
 
   Future<String?> getHtml(String pathOrUrl) async {
@@ -901,4 +1141,46 @@ class EmployeeKpiChartRow {
   final double workMinutes;
   final double totalAmount;
   final int invoiceCount;
+}
+
+/// One Cash/Credit Timer Logs table row (`/invoices/timer-logs`).
+class EmployeeTimerLogRow {
+  const EmployeeTimerLogRow({
+    required this.invoiceNo,
+    required this.invoiceRef,
+    required this.customer,
+    required this.workedBy,
+    required this.start,
+    required this.end,
+    required this.duration,
+    required this.status,
+  });
+
+  final String invoiceNo;
+  final String invoiceRef;
+  final String customer;
+  final String workedBy;
+  final String start;
+  final String end;
+  final String duration;
+  final String status;
+}
+
+/// Aggregated Done timer-log stats for one calendar day.
+class EmployeeTimerDayStats {
+  const EmployeeTimerDayStats({
+    required this.day,
+    required this.doneCount,
+    required this.avgWorkTime,
+    required this.avgSeconds,
+    required this.byWorkerAvg,
+  });
+
+  final DateTime day;
+  final int doneCount;
+  /// Website-style MM:SS average of Duration column.
+  final String avgWorkTime;
+  final double avgSeconds;
+  /// Lowercase worker name → MM:SS avg.
+  final Map<String, String> byWorkerAvg;
 }

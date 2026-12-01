@@ -593,10 +593,10 @@ class InvoiceSummaryModel {
       verifyStatus: other.verifyStatus ?? verifyStatus,
       billedBy: other.billedBy ?? billedBy,
       taxAmount: other.taxAmount ?? taxAmount,
-      balance: other.balance ?? balance,
-      subtotal: other.subtotal ?? subtotal,
-      discountTotal: other.discountTotal ?? discountTotal,
-      total: other.total ?? total,
+      balance: preferBalance(other.balance, balance),
+      subtotal: preferAmount(other.subtotal, subtotal),
+      discountTotal: preferAmount(other.discountTotal, discountTotal),
+      total: preferAmount(other.total, total),
       supplierInvoiceNo: other.supplierInvoiceNo ?? supplierInvoiceNo,
       poNumber: other.poNumber ?? poNumber,
       supplierInvoiceAmount:
@@ -607,7 +607,7 @@ class InvoiceSummaryModel {
       moveState: other.moveState ?? moveState,
       paymentState: other.paymentState ?? paymentState,
       isPaid: other.isPaid || isPaid,
-      paymentMode: other.paymentMode ?? paymentMode,
+      paymentMode: preferPaymentMode(other.paymentMode, paymentMode),
       advanceAmount: other.advanceAmount ?? advanceAmount,
       oldBalance: other.oldBalance ?? oldBalance,
       gstType: other.gstType ?? gstType,
@@ -620,11 +620,119 @@ class InvoiceSummaryModel {
       remarks: other.remarks ?? remarks,
       workMinutes: other.workMinutes ?? workMinutes,
       workHours: other.workHours ?? workHours,
-      isCreditCustomer: other.isCreditCustomer || isCreditCustomer,
+      isCreditCustomer: other.isCreditCustomer ||
+          isCreditCustomer ||
+          (preferPaymentMode(other.paymentMode, paymentMode)
+                  ?.toLowerCase()
+                  .contains('credit') ??
+              false),
       sequencePrefix: other.sequencePrefix ?? sequencePrefix,
       invoiceType: other.invoiceType ?? invoiceType,
       b2bFlag: other.b2bFlag ?? b2bFlag,
       lines: other.lines.isNotEmpty ? other.lines : lines,
+    );
+  }
+
+  /// Prefer credit over a thin cash/upi tag so live PB polls don't flash colours.
+  static String? preferPaymentMode(String? a, String? b) {
+    final aa = (a ?? '').trim();
+    final bb = (b ?? '').trim();
+    final al = aa.toLowerCase();
+    final bl = bb.toLowerCase();
+    if (al.contains('credit')) return aa;
+    if (bl.contains('credit')) return bb;
+    if (aa.isNotEmpty) return aa;
+    if (bb.isNotEmpty) return bb;
+    return null;
+  }
+
+  /// Keep a real outstanding balance when the other side reports 0/null.
+  static double? preferBalance(double? a, double? b) {
+    final aa = a ?? 0;
+    final bb = b ?? 0;
+    if (aa > 0.0001 && bb > 0.0001) return aa >= bb ? a : b;
+    if (aa > 0.0001) return a;
+    if (bb > 0.0001) return b;
+    return a ?? b;
+  }
+
+  static double? preferAmount(double? a, double? b) {
+    final aa = a ?? 0;
+    final bb = b ?? 0;
+    if (aa > 0.0001 && bb > 0.0001) return aa >= bb ? a : b;
+    if (aa > 0.0001) return a;
+    if (bb > 0.0001) return b;
+    return a ?? b;
+  }
+
+  /// Merge a thin Payment Book poll row into a fuller catalog row.
+  /// Catalog (`this`) wins for colour-driving fields when PB is generic cash/0.
+  InvoiceSummaryModel absorbingPaymentBookRow(InvoiceSummaryModel pb) {
+    final pbMove = (pb.moveState ?? pb.status ?? '').toLowerCase().trim();
+    final cancelled = pbMove == 'cancel' ||
+        pbMove == 'cancelled' ||
+        pbMove == 'canceled';
+    final mode = preferPaymentMode(paymentMode, pb.paymentMode);
+    return InvoiceSummaryModel(
+      id: id ?? pb.id,
+      invoiceNumber: _preferPharmacyInvoiceNumber(
+        invoiceNumber,
+        pb.invoiceNumber,
+      ),
+      customer: (customer ?? '').trim().isNotEmpty ? customer : pb.customer,
+      pharmacyCustomerId: pharmacyCustomerId ?? pb.pharmacyCustomerId,
+      address: address ?? pb.address,
+      phone: phone ?? pb.phone,
+      responsiblePerson: responsiblePerson ?? pb.responsiblePerson,
+      doctor: doctor ?? pb.doctor,
+      invoiceDate: (invoiceDate ?? '').trim().isNotEmpty
+          ? invoiceDate
+          : pb.invoiceDate,
+      createdAt:
+          (createdAt ?? '').trim().isNotEmpty ? createdAt : pb.createdAt,
+      createDateDisplay: (createDateDisplay ?? '').trim().isNotEmpty
+          ? createDateDisplay
+          : pb.createDateDisplay,
+      expiryMedicineBill: expiryMedicineBill || pb.expiryMedicineBill,
+      verifyStatus: verifyStatus ?? pb.verifyStatus,
+      billedBy: billedBy ?? pb.billedBy,
+      taxAmount: preferAmount(taxAmount, pb.taxAmount),
+      balance: preferBalance(balance, pb.balance),
+      subtotal: preferAmount(subtotal, pb.subtotal),
+      discountTotal: preferAmount(discountTotal, pb.discountTotal),
+      total: preferAmount(total, pb.total),
+      supplierInvoiceNo: supplierInvoiceNo ?? pb.supplierInvoiceNo,
+      poNumber: poNumber ?? pb.poNumber,
+      supplierInvoiceAmount:
+          supplierInvoiceAmount ?? pb.supplierInvoiceAmount,
+      previousInvoice: previousInvoice ?? pb.previousInvoice,
+      deliveryDate: deliveryDate ?? pb.deliveryDate,
+      // Allow cancel from PB to win; otherwise keep catalog status.
+      status: cancelled ? (pb.status ?? status) : (status ?? pb.status),
+      moveState:
+          cancelled ? (pb.moveState ?? moveState) : (moveState ?? pb.moveState),
+      paymentState: paymentState ?? pb.paymentState,
+      isPaid: isPaid || pb.isPaid,
+      paymentMode: mode,
+      advanceAmount: advanceAmount ?? pb.advanceAmount,
+      oldBalance: oldBalance ?? pb.oldBalance,
+      gstType: gstType ?? pb.gstType,
+      discountCategory: discountCategory ?? pb.discountCategory,
+      discountType: discountType ?? pb.discountType,
+      discountRate: discountRate ?? pb.discountRate,
+      verifiedBy: verifiedBy ?? pb.verifiedBy,
+      expense: expense ?? pb.expense,
+      expenseAmt: expenseAmt ?? pb.expenseAmt,
+      remarks: remarks ?? pb.remarks,
+      workMinutes: workMinutes ?? pb.workMinutes,
+      workHours: workHours ?? pb.workHours,
+      isCreditCustomer: isCreditCustomer ||
+          pb.isCreditCustomer ||
+          (mode ?? '').toLowerCase().contains('credit'),
+      sequencePrefix: sequencePrefix ?? pb.sequencePrefix,
+      invoiceType: invoiceType ?? pb.invoiceType,
+      b2bFlag: b2bFlag ?? pb.b2bFlag,
+      lines: lines.isNotEmpty ? lines : pb.lines,
     );
   }
 

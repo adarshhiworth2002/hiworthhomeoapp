@@ -53,7 +53,9 @@ class InvoiceDetailService {
     }
 
     final needsHistory = _needsPaymentHistory(seed);
-    final needsLines = seed.id != null;
+    // Skip a second get_customer_invoice when the seed already has line rows
+    // (detail → Edit path). Callers that need a fresh pull pass empty lines.
+    final needsLines = seed.id != null && seed.lines.isEmpty;
 
     if (!needsHistory && !needsLines) return seed;
 
@@ -78,7 +80,10 @@ class InvoiceDetailService {
     if (results[1] != null) merged = merged.mergedWith(results[1]!);
 
     // Laravel detail/list often omit responsible_person — scrape edit form.
+    // Skip when the seed already had lines (Edit reopen): detail already
+    // tried, and the website scrape is the slowest part of open.
     if (!AppConfig.odooRpcEnabled &&
+        needsLines &&
         (merged.responsiblePerson ?? '').trim().isEmpty &&
         merged.id != null &&
         merged.id! > 0) {
